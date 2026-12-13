@@ -43,14 +43,17 @@ const _portPriceCache = {};
 const _PORT_PRICE_TTL     = 3 * 60 * 1000;
 const _PORT_PRICE_TTL_NXT = 30 * 1000;
 
-// 프리마켓 08:05~08:50, 애프터마켓 15:35~20:00 KST(평일) — api/quote.js,
+// 프리마켓 08:00~09:00, 애프터마켓 15:30~20:00 KST(평일) — api/quote.js,
 // api/stock.js의 isNxtTime()과 동일 판정 로직(서버와 클라이언트 각각 필요)
 function _isNxtTime() {
   const kst = new Date(Date.now() + 9 * 3600 * 1000);
   const day = kst.getUTCDay();
   if (day === 0 || day === 6) return false;
   const t = kst.getUTCHours() * 60 + kst.getUTCMinutes();
-  return (t >= 8 * 60 + 5 && t < 8 * 60 + 50) || (t >= 15 * 60 + 35 && t < 20 * 60);
+  // 2026-12-14: 08:05→08:00, 15:35→15:30으로 정정(VM kis_api._is_nxt_time과 일치).
+  // 08:50~09:00은 NXT 거래는 없지만 네이버가 전일종가(PREOPEN, 0%)를 주는 구간이라
+  // NXT 마지막 체결가가 더 정확해서 포함.
+  return (t >= 8 * 60 && t < 9 * 60) || (t >= 15 * 60 + 30 && t < 20 * 60);
 }
 function _portPriceTtl() { return _isNxtTime() ? _PORT_PRICE_TTL_NXT : _PORT_PRICE_TTL; }
 

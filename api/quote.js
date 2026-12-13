@@ -36,13 +36,33 @@ async function getKisPrice(ticker, appKey, appSecret, market = 'J') {
   };
 }
 
-// NXT 시간대 판단 (프리마켓 08:05~08:50, 애프터마켓 15:35~20:00 KST, 평일만)
+// NXT 시간대 판단 (프리마켓 08:00~09:00, 애프터마켓 15:30~20:00 KST, 평일만)
 function isNxtTime() {
   const kst = new Date(Date.now() + 9 * 3600 * 1000);
   const day = kst.getUTCDay();
   if (day === 0 || day === 6) return false;
   const t = kst.getUTCHours() * 60 + kst.getUTCMinutes();
-  return (t >= 8 * 60 + 5 && t < 8 * 60 + 50) || (t >= 15 * 60 + 35 && t < 20 * 60);
+  // 2026-12-14: 08:05→08:00, 15:35→15:30으로 정정(VM kis_api._is_nxt_time과 일치).
+  // 08:50~09:00은 NXT 거래는 없지만 네이버가 전일종가(PREOPEN, 0%)를 주는 구간이라
+  // NXT 마지막 체결가가 더 정확해서 포함.
+  return (t >= 8 * 60 && t < 9 * 60) || (t >= 15 * 60 + 30 && t < 20 * 60);
+}
+
+// 네이버 모바일 API의 overMarketPriceInfo = NXT(프리/애프터) 세션 시세.
+// 2026-12-14: Vercel의 KIS 앱키가 EGW02004(앱키 종류/도메인 불일치, HTTP 500)로 거부돼
+// NXT 조회가 전부 실패 → 네이버 장전값(전일종가·0%)이 노출되던 문제의 키 불필요 대체 경로.
+// 오늘(KST) 체결분일 때만 채택 — 08:00 직후 전일 애프터마켓 값이 남아있는 경우 배제.
+function naverOverMarket(d) {
+  const o = d && d.overMarketPriceInfo;
+  if (!o || !o.overPrice) return null;
+  const price = Number(String(o.overPrice).replace(/,/g, ''));
+  if (!price) return null;
+  const kstToday = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  if (!String(o.localTradedAt || '').startsWith(kstToday)) return null;
+  const mag = Number(String(o.compareToPreviousClosePrice ?? '0').replace(/,/g, ''));
+  const pct = Number(String(o.fluctuationsRatio ?? '0').replace(/,/g, ''));
+  const down = o.compareToPreviousPrice && /FALL|LOWER/i.test(o.compareToPreviousPrice.name || '');
+  return { price, chg: down ? -Math.abs(mag) : mag, chgPct: down ? -Math.abs(pct) : pct };
 }
 
 /** 알려진 ETF 배당주기 (Naver API가 단일월만 반환할 때 fallback) */
@@ -306,13 +326,18 @@ export default async function handler(req, res) {
     // NXT 시간대: NXT 거래 종목이면 실시간가로 교체 (ETF는 대부분 해당 없음)
     let usedNxt = false;
     if (isNxtTime()) {
-      try {
-        const nxtKey = process.env.KIS_APP_KEY, nxtSec = process.env.KIS_APP_SECRET;
-        if (nxtKey && nxtSec) {
-          const nxt = await getKisPrice(ticker, nxtKey, nxtSec, 'NX');
-          if (nxt.price) { price = nxt.price; chg = nxt.chg; chgPct = nxt.chgPct; usedNxt = true; }
-        }
-      } catch (_) {}
+      const ov = naverOverMarket(d);
+      if (ov) {
+        price = ov.price; chg = ov.chg; chgPct = ov.chgPct; usedNxt = true;
+      } else {
+        try {
+          const nxtKey = process.env.KIS_APP_KEY, nxtSec = process.env.KIS_APP_SECRET;
+          if (nxtKey && nxtSec) {
+            const nxt = await getKisPrice(ticker, nxtKey, nxtSec, 'NX');
+            if (nxt.price) { price = nxt.price; chg = nxt.chg; chgPct = nxt.chgPct; usedNxt = true; }
+          }
+        } catch (_) {}
+      }
     }
 
     // ── 배당 정보 ──────────────────────────────────────────────────

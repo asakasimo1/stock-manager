@@ -128,3 +128,12 @@ cd /Users/macbook/projects/stock-manager/frontend
 
 - [2026-08-12] `hsk-stockmanager.vercel.app` — `tab-autotrade.js` 자동완성 수정
   배포(`755a67a`) 후 최신 배포로 별칭 재지정.
+- [2026-12-14 08:2x KST] Vercel NXT 현재가 미반영 조치 — 원인: Vercel `KIS_APP_KEY/SECRET`로
+  KIS inquire-price(J·NX 모두)를 호출하면 HTTP 500 `EGW02004`(앱키 종류/도메인 불일치)로
+  거부됨(VM은 같은 시각 NXT 정상 — 대시보드 계좌의 두산에너빌리티 48,950원). Vercel 키가
+  VM 실전키와 다른 키(모의 키 추정)일 가능성, 미확정. 그동안 `/api/stock`·`/api/quote`가
+  조용히 네이버 장전값(전일종가·0%)으로 폴백. 조치: (1) 네이버 `overMarketPriceInfo`
+  (NXT 세션 시세, 키 불필요)를 NXT 시간대 1순위 소스로 사용, KIS는 보조 (2) NXT 판정
+  시간 08:05~08:50/15:35~ → 08:00~09:00/15:30~20:00으로 정정(api/stock·quote, tab-portfolio)
+  (3) `/api/stock?ticker=..&debug=1`로 KIS 실패 사유 확인 가능. ETF는 네이버에 NXT 시세가
+  없어 정규장 값 유지. **미해결: Vercel KIS 키 정합성 확인 필요.**

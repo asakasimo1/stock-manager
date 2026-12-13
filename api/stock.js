@@ -6,20 +6,40 @@
 
 import { getSharedKisToken } from './_kis-token.js';
 
-// NXT 시간대 판단 (프리마켓 08:05~08:50, 애프터마켓 15:35~20:00 KST, 평일만)
+// NXT 시간대 판단 (프리마켓 08:00~09:00, 애프터마켓 15:30~20:00 KST, 평일만)
 function isNxtTime() {
   const kst = new Date(Date.now() + 9 * 3600 * 1000);
   const day = kst.getUTCDay();
   if (day === 0 || day === 6) return false;
   const t = kst.getUTCHours() * 60 + kst.getUTCMinutes();
-  return (t >= 8 * 60 + 5 && t < 8 * 60 + 50) || (t >= 15 * 60 + 35 && t < 20 * 60);
+  // 2026-12-14: 08:05→08:00, 15:35→15:30으로 정정(VM kis_api._is_nxt_time과 일치).
+  // 08:50~09:00은 NXT 거래는 없지만 네이버가 전일종가(PREOPEN, 0%)를 주는 구간이라
+  // NXT 마지막 체결가가 더 정확해서 포함.
+  return (t >= 8 * 60 && t < 9 * 60) || (t >= 15 * 60 + 30 && t < 20 * 60);
+}
+
+// 네이버 모바일 API의 overMarketPriceInfo = NXT(프리/애프터) 세션 시세.
+// 2026-12-14: Vercel의 KIS 앱키가 EGW02004(앱키 종류/도메인 불일치, HTTP 500)로 거부돼
+// NXT 조회가 전부 실패 → 네이버 장전값(전일종가·0%)이 노출되던 문제의 키 불필요 대체 경로.
+// 오늘(KST) 체결분일 때만 채택 — 08:00 직후 전일 애프터마켓 값이 남아있는 경우 배제.
+function naverOverMarket(d) {
+  const o = d && d.overMarketPriceInfo;
+  if (!o || !o.overPrice) return null;
+  const price = Number(String(o.overPrice).replace(/,/g, ''));
+  if (!price) return null;
+  const kstToday = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  if (!String(o.localTradedAt || '').startsWith(kstToday)) return null;
+  const mag = Number(String(o.compareToPreviousClosePrice ?? '0').replace(/,/g, ''));
+  const pct = Number(String(o.fluctuationsRatio ?? '0').replace(/,/g, ''));
+  const down = o.compareToPreviousPrice && /FALL|LOWER/i.test(o.compareToPreviousPrice.name || '');
+  return { price, chg: down ? -Math.abs(mag) : mag, chgPct: down ? -Math.abs(pct) : pct };
 }
 
 // NXT 실시간 현재가 조회 — NXT 비대상 종목이면 null 반환
-async function getNxtPrice(ticker) {
+async function getNxtPrice(ticker, dbg = {}) {
   const appKey    = process.env.KIS_APP_KEY;
   const appSecret = process.env.KIS_APP_SECRET;
-  if (!appKey || !appSecret) return null;
+  if (!appKey || !appSecret) { dbg.reason = 'KIS 키 환경변수 없음'; return null; }
   try {
     // 2026-09-03: 이 함수 자체 발급 대신 Oracle(coin-runner)의 공유 토큰
     // 캐시를 우선 재사용 — 배경은 _kis-token.js 참고
@@ -48,15 +68,16 @@ async function getNxtPrice(ticker) {
       // 재시도 없이는 산발적으로 재발할 수 있음.
       await new Promise(res => setTimeout(res, 400));
       r = await doFetch();
-      if (!r.ok) return null;
+      if (!r.ok) { dbg.reason = `KIS HTTP ${r.status}`; return null; }
     }
     const d = await r.json();
-    if (d.rt_cd !== '0') return null;
+    if (d.rt_cd !== '0') { dbg.reason = `KIS ${d.msg_cd||d.rt_cd}: ${d.msg1}`; return null; }
     const o = d.output;
     const price = Number(o.stck_prpr) || 0;
-    if (!price) return null;
+    if (!price) { dbg.reason = 'NXT 현재가 0(비대상 종목/무체결)'; return null; }
     return { price, chg: Number(o.prdy_vrss), chgPct: Number(o.prdy_ctrt), name: o.hts_kor_isnm || '' };
-  } catch {
+  } catch (e) {
+    dbg.reason = `예외: ${e.message}`;
     return null;
   }
 }
@@ -104,15 +125,7 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: '6자리 숫자 종목코드를 입력하세요' });
     }
 
-    // NXT 시간대: KIS NXT 현재가 우선 조회 (NXT 거래 종목이면 실시간가 반환)
-    if (isNxtTime()) {
-      const nxt = await getNxtPrice(ticker);
-      if (nxt) {
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(200).json({ ticker, name: nxt.name, price: nxt.price, chg: nxt.chg, chgPct: nxt.chgPct, nxt: true });
-      }
-    }
-
+    const nxtDbg = {};
     try {
       const url = `https://m.stock.naver.com/api/stock/${ticker}/basic`;
       const r = await fetch(url, { headers: ua });
@@ -124,10 +137,24 @@ export default async function handler(req, res) {
       const chgPct = Number(String(d.fluctuationsRatio           ?? '0').replace(/,/g, ''));
       const name   = d.stockName ?? d.corporateName ?? '';
 
+      // NXT 시간대: 네이버 NXT 세션 시세 우선 → 없으면 KIS NXT 조회
+      if (isNxtTime()) {
+        const ov = naverOverMarket(d);
+        if (ov) {
+          res.setHeader('Cache-Control', 'no-store');
+          return res.status(200).json({ ticker, name, price: ov.price, chg: ov.chg, chgPct: ov.chgPct, nxt: true, src: 'naver-over' });
+        }
+        const nxt = await getNxtPrice(ticker, nxtDbg);
+        if (nxt) {
+          res.setHeader('Cache-Control', 'no-store');
+          return res.status(200).json({ ticker, name: nxt.name || name, price: nxt.price, chg: nxt.chg, chgPct: nxt.chgPct, nxt: true, src: 'kis' });
+        }
+      }
+
       if (!price) throw new Error('가격 정보 없음');
 
       res.setHeader('Cache-Control', 'no-store');
-      return res.status(200).json({ ticker, name, price, chg, chgPct });
+      return res.status(200).json({ ticker, name, price, chg, chgPct, ...(req.query.debug ? { nxtWindow: isNxtTime(), nxtFail: nxtDbg.reason || null } : {}) });
     } catch (e) {
       return res.status(500).json({ error: e.message, ticker });
     }
