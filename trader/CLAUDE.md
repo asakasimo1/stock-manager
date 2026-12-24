@@ -314,3 +314,13 @@ sudo systemctl restart coin-daemon
   XRP 보유량(103.71개) 전부가 이미 진짜 매도주문 2건에 물려있어 이 2개
   격자에 대응하는 실물 코인이 애초에 없는 유령 장부였음을 확인, PATCH로
   수동 정리. 관련 커밋: `8fe2e41`.
+
+
+## 2026-12-24 텔레그램 알림 전면 중단 (작성: Claude, Windows PC) — Claude↔Codex 공유 기록
+
+- 사용자 요청: "my stock bot에서 나오는 알림 다 제거". 커밋 `189c91f`(push·VM 반영·데몬 재시작 완료).
+- 구현: 환경변수 **`TELEGRAM_NOTIFY=1`일 때만 전송**(기본=차단). `trader/notify.py`(`ENABLED`, `send()` 조기 반환), `modules/telegram.py`(`_NOTIFY_ENABLED`), `modules/telegram_bot.py`(`_is_configured()`), `run_allot_check.py`·`run_ipo_reminder.py`(토큰 비움/조기 반환). VM `.env`에는 `TELEGRAM_NOTIFY`가 없음 → 전부 차단.
+- 되살리려면 VM `.env`에 `TELEGRAM_NOTIFY=1` 추가 후 데몬 재시작. **알림 삭제가 아니라 스위치**이므로 코드 롤백 불필요.
+- 영향 범위: coin-daemon·stock-daemon·scalp-daemon·surge-alert(재시작 후 active, 직후 3분 오류 0). 사용자가 대화형으로 쓰는 텔레그램 봇(`run_telegram.bat`, `telegram_bot.py` 폴링)은 그대로. GitHub Actions 워크플로우는 계속 돌지만 전송은 차단됨.
+- 교차 점검: [ ] `trader/notify.py`에 `TELEGRAM_NOTIFY` 분기 [ ] VM `.env`에 해당 변수 없음 [ ] `systemctl is-active coin-daemon stock-daemon scalp-daemon surge-alert` [ ] 텔레그램에 자동매매·급등 알림이 실제로 오지 않음.
+- 주의(운영): 실매매 데몬 재시작·push는 사용자가 명시 허가한 뒤에만(이번에도 자동 분류기가 한 번 차단함 → 로컬 커밋 후 허가받은 단일 명령으로 실행).
