@@ -11,6 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import config
 
 _API_BASE = "https://api.telegram.org/bot{token}/{method}"
+# 2026-12-24 사용자 요청으로 텔레그램 알림 전면 중단. 다시 켜려면 환경변수 TELEGRAM_NOTIFY=1
+_NOTIFY_ENABLED = os.environ.get("TELEGRAM_NOTIFY", "") == "1"
 
 
 def _api(method: str, **params) -> dict:
@@ -21,7 +23,9 @@ def _api(method: str, **params) -> dict:
 
 
 def send_message(text: str, chat_id: str = None) -> bool:
-    """텔레그램 메시지 전송. 성공 시 True 반환."""
+    """텔레그램 메시지 전송. 성공 시 True 반환. 알림이 꺼져 있으면(기본) 보내지 않고 False."""
+    if not _NOTIFY_ENABLED:
+        return False
     token = getattr(config, "TELEGRAM_BOT_TOKEN", "")
     if not token or token == "YOUR_TELEGRAM_BOT_TOKEN":
         print("[텔레그램] 봇 토큰 없음. telegram_setup.py를 먼저 실행하세요.")

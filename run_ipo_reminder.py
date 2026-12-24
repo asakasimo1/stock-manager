@@ -20,6 +20,9 @@ def _today_kst() -> str:
 
 
 def _send(bot_token: str, chat_id: str, msg: str) -> bool:
+    # 2026-12-24 텔레그램 알림 전면 중단(다시 켜려면 TELEGRAM_NOTIFY=1)
+    if os.environ.get("TELEGRAM_NOTIFY", "") != "1":
+        return False
     try:
         import requests
         r = requests.post(

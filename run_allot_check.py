@@ -48,6 +48,9 @@ def main():
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id   = os.environ.get("TELEGRAM_CHAT_ID", "")
+    # 2026-12-24 텔레그램 알림 전면 중단(다시 켜려면 TELEGRAM_NOTIFY=1)
+    if os.environ.get("TELEGRAM_NOTIFY", "") != "1":
+        bot_token = chat_id = ""
 
     targets = []
     for rec in records:

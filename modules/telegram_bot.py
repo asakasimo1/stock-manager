@@ -40,7 +40,13 @@ def _url(method: str) -> str:
     return _TELEGRAM_API.format(token=config.TELEGRAM_BOT_TOKEN, method=method)
 
 
+# 2026-12-24 사용자 요청으로 텔레그램 알림 전면 중단. 다시 켜려면 환경변수 TELEGRAM_NOTIFY=1
+_NOTIFY_ENABLED = os.environ.get("TELEGRAM_NOTIFY", "") == "1"
+
+
 def _is_configured() -> bool:
+    if not _NOTIFY_ENABLED:
+        return False
     return (
         hasattr(config, "TELEGRAM_BOT_TOKEN")
         and config.TELEGRAM_BOT_TOKEN not in ("", "YOUR_TELEGRAM_BOT_TOKEN")
