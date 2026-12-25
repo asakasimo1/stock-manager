@@ -1633,8 +1633,18 @@ function atRenderDailyCard(data, idx) {
   const card = document.getElementById(`at-day-card-${idx}`);
   if (!card) return;
 
+  // KIS 실제 체결 기준 당일손익(job_balance가 날짜별로 기록, 2026-12-26~). 그리드 장부는
+  // 체결 오판으로 틀릴 수 있어 이 값이 있으면 함께 보여준다.
+  const _real = (typeof _atAccount !== 'undefined' && _atAccount && _atAccount.day_pnl_history && data)
+    ? _atAccount.day_pnl_history[data.date] : undefined;
+  const _realHtml = (typeof _real === 'number')
+    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);display:flex;justify-content:space-between;align-items:center;font-size:11px">
+         <span style="color:var(--muted)">실제 체결 기준 당일손익</span>
+         <b style="color:${_real > 0 ? '#22c55e' : _real < 0 ? '#ef4444' : 'var(--muted)'}">${_real >= 0 ? '+' : ''}${Math.round(_real).toLocaleString()}원</b>
+       </div>` : '';
+
   if (!data || !data.sells.length) {
-    card.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:4px 0">체결 없음</div>';
+    card.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:4px 0">체결 없음</div>' + _realHtml;
     return;
   }
   const net    = data.netProfit;
@@ -1645,7 +1655,7 @@ function atRenderDailyCard(data, idx) {
   card.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px">
       <div style="text-align:center">
-        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">순수익</div>
+        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">순수익${_real !== undefined ? ' (장부)' : ''}</div>
         <div style="font-size:17px;font-weight:800;color:${netCls}">${netStr}</div>
       </div>
       <div style="text-align:center">
@@ -1653,6 +1663,7 @@ function atRenderDailyCard(data, idx) {
         <div style="font-size:17px;font-weight:800;color:var(--text)">${cnt}건</div>
       </div>
     </div>
+    ${_realHtml}
     <div id="at-day-detail-${idx}" style="display:none;margin-top:10px">
       <div style="overflow-x:auto;border-radius:8px;border:1px solid var(--border)">
         <table style="width:100%;border-collapse:collapse;font-size:11px">

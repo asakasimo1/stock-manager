@@ -106,6 +106,12 @@ def _rebalance_grid(job: dict, grids: list, cur_price: float, market_open: bool)
 
         top = max(float(g["level"]) for g in grids)
         new_level = kis_api.round_price(top * (1 + grid_pct / 100))
+        # 2026-12-26 — 재배치 목표가 현재가 이상이면 "지정가 매수"가 아니라 즉시 시장가
+        # 체결되는 주문이 된다(12/23 실사고: 현재가 52,300원인데 55,300원으로 재배치 →
+        # 장부엔 55,300 매수, 실제론 시장가 체결). 그 경우엔 레벨을 옮기지 않고 idle로만
+        # 되돌려서 _fill_idle이 현재가 아래 가장 가까운 레벨에 다시 걸게 한다.
+        if new_level >= cur_price:
+            new_level = int(level)
         grid.update(level=new_level, state="idle", order_no="", org_no="",
                     qty=0, last_buy_price=0, last_sell_price=0)
         changed = True
@@ -174,9 +180,11 @@ def _rebalance_grid(job: dict, grids: list, cur_price: float, market_open: bool)
                     qty=0, last_buy_price=0, last_sell_price=0)
         changed = True
 
-    if changed:
-        job["lower_price"] = min(float(g["level"]) for g in grids)
-        job["upper_price"] = max(float(g["level"]) for g in grids)
+    # 2026-12-26 — 예전엔 여기서 job.lower_price/upper_price를 격자 최저/최고 레벨로
+    # 덮어썼는데, 재배치로 사다리가 현재가를 따라 올라가면 상한도 같이 올라가서
+    # 현재가가 항상 "범위 안"으로 판정됐다. 그 결과 _check_out_of_range의 이탈 타이머
+    # (auto_reinit_minutes)가 계속 리셋돼 범위 재설정이 영원히 발동하지 않았다
+    # (12/23 두산에너빌리티: 14번 재배치, 재설정 0번). 범위는 초기화/재초기화 때만 바꾼다.
     return changed
 
 
@@ -203,6 +211,64 @@ def _invalidate_pending():
     _pending_fetched_at = 0.0
 
 
+# ── 체결 검증 (2026-12-26) ─────────────────────────────────────
+# 예전엔 "주문번호가 미체결 목록에서 사라짐 = 체결"로 간주해서, KRX 15:30 마감으로
+# 당일 주문이 소멸하거나 거부/취소된 경우도 체결로 기록되어 장부(trade_history)에
+# 가짜 수익이 쌓이고 격자 상태가 실제 계좌와 어긋났다(실측: 12/11~12/24 장부
+# +36,417원 vs KIS 체결 기준 +5,375원). 이제 미체결에서 사라진 주문은 KIS 일별
+# 체결내역에 그 주문번호가 있어야만 체결로 인정하고, 체결가도 실제 평균체결가를 쓴다.
+EXPIRE_CONFIRM_SEC = 60      # 체결내역 반영 지연 가능성 — 이 시간 동안 체결내역에 없을 때만 "만료"로 판정
+_EXEC_TTL_SEC      = 15
+_exec_cache: dict  = {"at": 0.0, "date": "", "map": None}
+_vanished_since: dict = {}   # order_no -> 처음 "미체결에서 사라짐"을 본 monotonic 시각
+
+
+def _get_exec_map(date_str: str):
+    """date_str(YYYY-MM-DD) 하루치 KIS 체결내역을 {order_no: execution}로 반환. 조회 실패 시 None."""
+    now = time.monotonic()
+    if (_exec_cache["map"] is not None and _exec_cache["date"] == date_str
+            and now - _exec_cache["at"] < _EXEC_TTL_SEC):
+        return _exec_cache["map"]
+    try:
+        rows = kis_api.get_daily_executions(date_str.replace("-", ""))
+    except Exception as e:
+        logger.warning("체결내역 조회 실패 — 체결 판정 보류: %s", e)
+        return None
+    exec_map = {r["order_no"]: r for r in rows if r.get("order_no")}
+    _exec_cache.update(at=now, date=date_str, map=exec_map)
+    return exec_map
+
+
+def _fill_verdict(order_no: str, order_date: str, today_str: str):
+    """미체결 목록에서 사라진 주문의 정체를 판정한다.
+    반환: ("filled", execution) / ("expired", None) / (None, None)=아직 판단 보류."""
+    exec_map = _get_exec_map(order_date or today_str)
+    if exec_map is None:
+        return None, None
+    ex = exec_map.get(order_no)
+    if ex and ex.get("qty", 0) > 0:
+        _vanished_since.pop(order_no, None)
+        return "filled", ex
+    first = _vanished_since.setdefault(order_no, time.monotonic())
+    if time.monotonic() - first < EXPIRE_CONFIRM_SEC:
+        return None, None
+    _vanished_since.pop(order_no, None)
+    return "expired", None
+
+
+def _free_shares(ticker: str, grids: list):
+    """계좌 보유수량 중 이미 매도 격자(sell_waiting)에 배정된 수량을 뺀 '자유 물량'.
+    조회 실패 시 None."""
+    try:
+        bal = kis_api.get_balance()
+    except Exception as e:
+        logger.warning("잔고 조회 실패 — 고아물량 판정 보류: %s", e)
+        return None
+    held = sum(h["qty"] for h in bal.get("holdings", []) if h.get("ticker") == ticker)
+    committed = sum(int(g.get("qty", 0) or 0) for g in grids if g.get("state") == "sell_waiting")
+    return held - committed
+
+
 def _extract_held_inventory(job: dict) -> list:
     """재초기화 전, 실제 보유 중인(매수 체결된) 물량을 회수한다.
     stop_grid()는 미체결 주문만 취소하므로 보유 주식 자체는 계좌에 남는데,
@@ -224,13 +290,19 @@ def _extract_held_inventory(job: dict) -> list:
                     g.get("last_buy_price", int(g["level"])) * (1 + grid_pct / 100)),
             })
         elif state == "buy_waiting" and order_no and order_no not in pending:
-            # 감지되지 않은 매수 체결 — 다음 사이클을 기다리지 않고 바로 회수
-            level = int(g["level"])
-            held.append({
-                "qty":        qty,
-                "buy_price":  level,
-                "sell_price": kis_api.round_price(level * (1 + grid_pct / 100)),
-            })
+            # 감지되지 않은 매수 체결 — 다음 사이클을 기다리지 않고 바로 회수.
+            # 2026-12-26: 미체결 목록에서 사라졌다는 것만으론 체결이 아니므로(만료/취소 가능)
+            # KIS 체결내역으로 실제 체결이 확인된 경우에만 회수한다.
+            verdict, ex = _fill_verdict(order_no, g.get("order_date", ""),
+                                        datetime.now(KST).strftime("%Y-%m-%d"))
+            if verdict == "filled":
+                level = int(g["level"])
+                bp = int(ex.get("price") or level)
+                held.append({
+                    "qty":        int(ex.get("qty") or qty),
+                    "buy_price":  bp,
+                    "sell_price": kis_api.round_price(bp * (1 + grid_pct / 100)),
+                })
         elif state == "idle":
             # 매도등록/재매수 실패 후 idle로 남으며 수량만 남은 "고아물량" —
             # 이 분기가 없으면 sell_waiting/buy_waiting만 보는 위 조건들에
@@ -323,7 +395,8 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
             sell_price0 = above[0] if above else kis_api.round_price(cur_price * (1 + grid_pct / 100))
             time.sleep(0.25)
             r1 = kis_api.place_order(ticker, "SELL", qty0, sell_price0, "limit")
-            grids.append({"level": cur_price, "state": "sell_waiting",
+            lvl0 = kis_api.round_price(cur_price)   # NXT 현재가는 호가단위에 안 맞을 수 있음
+            grids.append({"level": lvl0, "state": "sell_waiting",
                           "order_no": r1["order_no"], "org_no": r1.get("org_no", ""),
                           "qty": qty0, "last_buy_price": cur_price, "last_sell_price": sell_price0,
                           "order_date": str(datetime.now(KST).date())})
@@ -387,7 +460,8 @@ def _fill_idle(grids, ticker, cur_price, krw_per_grid, bwc_fn, max_active):
     for grid in candidates:
         if bwc_fn() >= max_active:
             break
-        level = int(grid["level"])
+        level = kis_api.round_price(int(grid["level"]))
+        grid["level"] = level
         qty = _buy_qty(krw_per_grid, level)
         try:
             time.sleep(0.25)
@@ -431,16 +505,28 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
     def bwc():
         return sum(1 for g in grids if g.get("state") in ("buy_waiting", "sell_waiting"))
 
+    free_cache = None   # 고아물량 판정용 '자유 물량'(이번 사이클 첫 필요 시 1회 조회)
     for i, grid in enumerate(grids):
         state    = grid.get("state", "idle")
         level    = int(grid["level"])
+        # 호가단위에 안 맞는 레벨(예: 초기 시장가 매수 격자가 NXT 현재가 52,250원 그대로
+        # 저장됨 → 재매수 때마다 "주식주문호가단위 오류" 반복, 12/22~12/24 수천 건)을 정규화
+        _rl = kis_api.round_price(level)
+        if _rl != level:
+            grid["level"] = level = _rl
+            changed = True
         order_no = grid.get("order_no", "")
 
         if state == "buy_waiting" and order_no:
             if order_no not in pending:
                 order_date = grid.get("order_date", "")
-                if order_date and order_date < today_str:
-                    # 전일 미체결 → 장 시작 시 재등록
+                verdict, ex = (None, None)
+                if market_open:
+                    verdict, ex = _fill_verdict(order_no, order_date, today_str)
+                if market_open and verdict is None:
+                    pass   # 체결내역 조회 실패/반영 지연 — 다음 사이클에 다시 판정
+                elif verdict == "expired":
+                    # 체결 없이 사라짐(전일 만료, 15:30 KRX 마감, 거부/취소) — 같은 가격으로 재등록
                     if market_open:
                         qty2 = _buy_qty(krw_per_grid, level)
                         try:
@@ -451,15 +537,19 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                                         last_buy_price=level, order_date=today_str)
                             changed = True
                             _invalidate_pending()
-                            logger.info("↻전일만료→재등록(매수) %s원 %d주", f"{level:,}", qty2)
+                            logger.info("↻미체결 소멸→재등록(매수) %s원 %d주", f"{level:,}", qty2)
                         except Exception as e:
                             grid.update(state="idle", order_no="", org_no="")
                             logger.error("만료재등록실패(매수) %s원: %s", f"{level:,}", e)
-                else:
-                    # 당일 체결 → 매도 등록 (장 중에만 처리)
+                elif verdict == "filled":
+                    # 체결내역에서 확인된 매수 체결 → 매도 등록 (장 중에만 처리)
                     if market_open:
                         qty = grid["qty"]
-                        avg = grid["last_buy_price"]
+                        if ex.get("qty", qty) != qty:
+                            logger.warning("부분체결 감지(매수 %s원): 주문 %d주 / 체결 %d주 — 체결수량으로 보정", f"{level:,}", qty, ex["qty"])
+                            qty = grid["qty"] = int(ex["qty"])
+                        avg = ex.get("price") or grid["last_buy_price"]   # 실제 평균체결가
+                        grid["last_buy_price"] = avg
                         _buy_time = datetime.now(KST).strftime("%H:%M")
                         grid.update(order_no="", org_no="", buy_time=_buy_time)
                         sell_price = kis_api.round_price(avg * (1 + grid_pct / 100))
@@ -483,8 +573,13 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
         elif state == "sell_waiting" and order_no:
             if order_no not in pending:
                 order_date = grid.get("order_date", "")
-                if order_date and order_date < today_str:
-                    # 전일 미체결 매도 → 장 시작 시 재등록 (보유 주식 재매도)
+                verdict, ex = (None, None)
+                if market_open:
+                    verdict, ex = _fill_verdict(order_no, order_date, today_str)
+                if market_open and verdict is None:
+                    pass   # 체결내역 조회 실패/반영 지연 — 다음 사이클에 다시 판정
+                elif verdict == "expired":
+                    # 체결 없이 사라진 매도 주문(전일 만료/15:30 마감/거부) → 재등록 (보유 주식 재매도)
                     if market_open:
                         sell_price = int(grid["last_sell_price"])
                         qty = grid["qty"]
@@ -495,16 +590,18 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                                         org_no=r.get("org_no",""), order_date=today_str)
                             changed = True
                             _invalidate_pending()
-                            logger.info("↻전일만료→재등록(매도) %s원 %d주", f"{sell_price:,}", qty)
+                            logger.info("↻미체결 소멸→재등록(매도) %s원 %d주", f"{sell_price:,}", qty)
                         except Exception as e:
                             grid.update(order_no="", org_no="")
                             logger.error("만료재등록실패(매도) %s원: %s", f"{level:,}", e)
-                else:
-                    # 당일 체결 (장 중에만 처리)
+                elif verdict == "filled":
+                    # 체결내역에서 확인된 매도 체결 (장 중에만 처리)
                     if market_open:
-                        sell_exec = grid["last_sell_price"]
+                        sell_exec = ex.get("price") or grid["last_sell_price"]   # 실제 평균체결가
                         buy_exec  = grid["last_buy_price"]
                         qty       = grid["qty"]
+                        if ex.get("qty", qty) != qty:
+                            logger.warning("부분체결 감지(매도 %s원): 주문 %d주 / 체결 %d주", f"{level:,}", qty, ex["qty"])
                         pnl = (sell_exec * (1 - kis_api.SELL_FEE) - buy_exec * (1 + kis_api.BUY_FEE)) * qty
                         job["total_profit_krw"] = round(job.get("total_profit_krw", 0) + pnl, 0)
                         job["trade_count"]      = job.get("trade_count", 0) + 1
@@ -565,6 +662,22 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
             # 034020 두산에너빌리티 1주가 실제로 이렇게 방치돼 있었음).
             # 재초기화를 기다리지 않고 매 사이클 재시도해서 즉시 복구한다.
             qty        = grid.get("qty", 0)
+            # 2026-12-26 — 장부상 물량이 실제 계좌에 없는 '유령 고아물량'이면(체결 오판의
+            # 잔재) 매 사이클 "주문 가능한 수량을 초과" 오류를 수천 번 내다가, 나중에 다른
+            # 격자가 산 진짜 주식을 옛 가격(52,700원 등)에 팔아버렸다. 실제 보유 여유분이
+            # 있을 때만 매도 등록하고, 없으면 장부에서 정리한다.
+            if market_open:
+                if free_cache is None:
+                    free_cache = _free_shares(ticker, grids)
+                if free_cache is None:
+                    continue   # 잔고 조회 실패 — 다음 사이클
+                if free_cache < qty:
+                    logger.warning("유령 고아물량 정리 %s원 %d주 (계좌 여유수량 %d주) — 장부에서 제거",
+                                   f"{level:,}", qty, free_cache)
+                    grid.update(qty=0, last_buy_price=0, last_sell_price=0, order_no="", org_no="")
+                    changed = True
+                    continue
+                free_cache -= qty
             buy_price  = grid.get("last_buy_price") or level
             sell_price = grid.get("last_sell_price") or kis_api.round_price(buy_price * (1 + grid_pct / 100))
             # 2026-08-27 코인 그리드 실사고와 동일 위험 방지 — 이미 3격자
@@ -575,6 +688,9 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                 if cur_price <= buy_price / step_ratio:
                     buy_price  = kis_api.round_price(cur_price)
                     sell_price = kis_api.round_price(cur_price * (1 + grid_pct / 100))
+                # 옛 목표가가 현재가보다 낮으면 지정가 매도가 즉시 시장가 체결되어버리므로
+                # (12/24: 현재가 57,700원에 52,700원 지정가 매도) 최소한 현재가 +1격자로 올린다.
+                sell_price = max(sell_price, kis_api.round_price(cur_price * (1 + grid_pct / 100)))
             if market_open and qty > 0 and sell_price > 0:
                 try:
                     time.sleep(0.25)
@@ -714,6 +830,10 @@ def _check_out_of_range(job: dict, cur_price: int) -> bool:
     if not job.get("out_of_range_since"):
         job.update(out_of_range_since=now_kst(), out_of_range_notified=False)
         modified = True
+        # 텔레그램 알림이 꺼져 있어도 나중에 로그로 확인할 수 있게 남긴다
+        logger.info("그리드 범위 이탈 시작 [%s] %s: 현재가 %s원 범위 %s~%s원 (자동재초기화 %s분)",
+                    direction, name, f"{cur_price:,}", f"{lower:,.0f}", f"{upper:,.0f}",
+                    job.get("auto_reinit_minutes") or "미설정")
 
     if not job.get("out_of_range_notified"):
         job["out_of_range_notified"] = True
@@ -781,6 +901,8 @@ def _check_out_of_range(job: dict, cur_price: int) -> bool:
             "new_range": f"{nl:,}~{nu:,}",
         })
         job["reinit_history"] = hist[-20:]
+        logger.info("그리드 자동재초기화 %s: %s분 이탈 → 새 범위 %s~%s원 (현재가 %s원)",
+                    name, auto_min, f"{nl:,}", f"{nu:,}", f"{cur_price:,}")
         notify.send(f"🔄 <b>그리드 자동재초기화</b>  {name}\n  새 범위 {nl:,}~{nu:,}원")
 
     return modified

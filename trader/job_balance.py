@@ -75,16 +75,65 @@ def _sync_positions(holdings: list):
         logger.info("포지션 동기화: 변경 없음 (%d종목 일치)", len(kis_tickers))
 
 
-def _reconcile_trades():
+def calc_day_pnl(holdings: list, executions: list) -> float:
+    """당일손익 — 실제 체결(KIS 일별체결내역) 기준 현금흐름 방식 (2026-12-26).
+
+    종목별: (당일 매도대금 - 매도수수료/세금) - (당일 매수대금 + 매수수수료)
+            + 보유 평가금액(현재가) - 당일 시작 보유 평가금액(전일종가)
+    체결이 없는 보유종목은 (전일대비증감 × 수량). 입출금과 무관하고, 그리드 장부
+    (trade_history)에 의존하지 않는다 — 장부는 체결 오판으로 가짜 수익이 쌓였었다
+    (12/24: 장부 +5,371원 vs 실제 체결 기준 약 -2,700원).
+    """
+    sf, bf = kis_api.SELL_FEE, kis_api.BUY_FEE
+    held = {h["ticker"]: h for h in holdings}
+    by: dict = {}
+    for ex in executions:
+        d = by.setdefault(ex["ticker"], {"buy_q": 0, "sell_q": 0, "buy_amt": 0.0, "sell_amt": 0.0,
+                                         "last_price": ex["price"]})
+        amt = ex["price"] * ex["qty"]
+        if ex["side"] == "BUY":
+            d["buy_q"] += ex["qty"]; d["buy_amt"] += amt
+        else:
+            d["sell_q"] += ex["qty"]; d["sell_amt"] += amt
+        d["last_price"] = ex["price"]
+
+    total = 0.0
+    for t, h in held.items():
+        if t not in by:
+            total += h.get("bfdy_close_diff", 0) * h["qty"]
+    for t, d in by.items():
+        h = held.get(t)
+        end_q = h["qty"] if h else 0
+        mark = h["eval_price"] if h else 0
+        start_q = end_q - d["buy_q"] + d["sell_q"]
+        if h:
+            prev = h.get("prev_close") or (h["eval_price"] - h.get("bfdy_close_diff", 0))
+        elif start_q > 0:
+            try:
+                prev = int(float(kis_api.get_price(t).get("stck_sdpr") or 0)) or d["last_price"]
+            except Exception:
+                prev = d["last_price"]
+        else:
+            prev = 0
+        if start_q < 0:
+            logger.warning("당일손익: %s 시작 보유수량 추정 %d주(음수) — 체결/잔고 시차 가능", t, start_q)
+        net = d["sell_amt"] * (1 - sf) - d["buy_amt"] * (1 + bf)
+        total += net + end_q * mark - start_q * prev
+    return total
+
+
+def _reconcile_trades(executions=None):
     """오늘자 KIS 실제 체결 전체(자동매매 + MTS 등 수동 주문)를 조회해서
     아직 거래내역(trader_trades.json)에 없는 체결만 order_no 기준 중복 없이 추가.
     자동매매 각 잡이 개별적으로 log_trade()를 호출하지 않는 이유는, 여기서
-    KIS 체결 이력을 단일 진실 공급원으로 삼아 이중 기록을 방지하기 위함."""
-    try:
-        executions = kis_api.get_daily_executions()
-    except Exception as e:
-        logger.warning("일별체결조회 실패, 거래내역 반영 건너뜀: %s", e)
-        return
+    KIS 체결 이력을 단일 진실 공급원으로 삼아 이중 기록을 방지하기 위함.
+    executions를 넘기면(main에서 이미 조회한 경우) 재조회하지 않는다."""
+    if executions is None:
+        try:
+            executions = kis_api.get_daily_executions()
+        except Exception as e:
+            logger.warning("일별체결조회 실패, 거래내역 반영 건너뜀: %s", e)
+            return
 
     if not executions:
         return
@@ -131,25 +180,19 @@ def main():
     logger.info("잔고 조회 시작")
     try:
         bal = _get_balance_with_retry()
-        # 당일손익 = (보유종목의 전일종가 대비 평가변동) + (오늘 완료된 그리드
-        # 매매 실현손익). 총자산평가금액 단순 비교(전일 대비) 방식은 당일
-        # 입출금까지 손익으로 잡아버리는 문제가 있어(실측: 10만원 입금이
-        # 그대로 손익에 섞임) 폐기 — 아래 방식은 가격 변동/체결 기반이라
-        # 입출금과 무관하게 항상 정확함.
+        # 당일손익은 실제 체결(KIS 일별체결내역) 기준 현금흐름 방식 — calc_day_pnl() 참고.
+        # (예전 방식: 보유종목 전일종가 대비 평가변동 + 그리드 장부 실현손익 → 장부가
+        # 체결 오판으로 틀려 있어 실제와 어긋났음.)
         today_str = datetime.now(KST).strftime("%Y-%m-%d")
-        unrealized_day = sum(h.get("bfdy_close_diff", 0) * h["qty"] for h in bal["holdings"])
-
-        realized_today = 0
+        executions = None
         try:
-            grid_jobs = gist_writer._read_gist_file("stock_grid_jobs.json") or []
-            for gj in grid_jobs:
-                for t in gj.get("trade_history", []):
-                    if t.get("date") == today_str:
-                        realized_today += t.get("profit", 0)
+            executions = kis_api.get_daily_executions()
         except Exception as e:
-            logger.warning("그리드 당일 실현손익 집계 실패: %s", e)
-
-        daily_pnl = round(unrealized_day + realized_today, 0)
+            logger.warning("일별체결조회 실패 — 당일손익은 보유종목 전일대비만으로 계산: %s", e)
+        if executions is not None:
+            daily_pnl = round(calc_day_pnl(bal["holdings"], executions), 0)
+        else:
+            daily_pnl = round(sum(h.get("bfdy_close_diff", 0) * h["qty"] for h in bal["holdings"]), 0)
         bfdy_total_eval = bal.get("bfdy_total_eval", 0)
         day_ret = round(daily_pnl / bfdy_total_eval * 100, 2) if bfdy_total_eval else 0
 
@@ -182,6 +225,14 @@ def main():
             ],
             "pending_orders": pending_orders,
         }
+        # 날짜별 실제 체결 기준 당일손익 이력 (프런트 일별 카드가 장부 대신 참고) — 최근 90일
+        try:
+            prev_acc = gist_writer._read_gist_file("account_balance.json") or {}
+            hist = dict(prev_acc.get("day_pnl_history") or {})
+        except Exception:
+            hist = {}
+        hist[today_str] = daily_pnl
+        account_data["day_pnl_history"] = {k: hist[k] for k in sorted(hist)[-90:]}
         ok = gist_writer._write_gist({"account_balance.json": account_data})
         logger.info("잔고 Gist 업데이트 %s — 보유 %d종목  당일손익 %s원 (%+.2f%%)  미체결 %d건",
                     "완료" if ok else "실패", len(bal["holdings"]), f"{daily_pnl:+,.0f}", day_ret, len(pending_orders))
@@ -194,7 +245,7 @@ def main():
         except Exception as e:
             logger.warning("포지션 동기화 건너뜀: %s", e)
         try:
-            _reconcile_trades()
+            _reconcile_trades(executions)
         except Exception as e:
             logger.warning("거래내역 반영 건너뜀: %s", e)
     except Exception as e:

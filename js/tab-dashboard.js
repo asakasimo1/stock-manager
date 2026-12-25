@@ -676,17 +676,15 @@ async function renderTraderSummary(trades, account) {
     const updLabel = account.updated_at
       ? `<span style="font-size:11px;color:var(--muted);margin-left:6px">${account.updated_at} 기준</span>` : '';
 
-    // 당일 손익은 tab-autotrade.js "일별 손익 현황"과 동일한 계산식(atCalcDayProfit —
-    // 매도잡+그리드+스캘핑 실현손익 합계)을 그대로 사용해서 자동 주식매매 탭에
-    // 표시되는 숫자와 항상 일치하도록 함. 계산 대상 날짜는 "오늘"이 아니라
-    // account.updated_at의 날짜 — job_balance.py가 평일 08~20시에만 도는 구조라
-    // 주말/공휴일엔 updated_at이 마지막 거래일에 멈춰 있고, 그 날짜를 그대로 쓰면
-    // "거래 없는 날인데 0원"으로 오해되는 대신 마지막 거래일 손익이 자연스럽게 표시됨.
-    await _ensureAutoTradeJobsLoaded();
-    const dayDateStr = (account.updated_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
-    const dayData = (typeof atCalcDayProfit === 'function') ? atCalcDayProfit(dayDateStr) : null;
-    const dayPnl  = dayData ? dayData.netProfit : (account.day_pnl || 0);
-    const dayRet  = account.total_eval > 0 ? (dayPnl / account.total_eval * 100) : 0;
+    // 당일 손익은 job_balance.py가 KIS 실제 체결내역(일별체결조회) 기준 현금흐름 방식으로
+    // 계산해 account.day_pnl에 넣어준 값을 그대로 쓴다(2026-12-26). 예전엔 그리드 장부
+    // (trade_history)를 합산하는 atCalcDayProfit을 썼는데, 장부가 "미체결에서 사라짐 =
+    // 체결"로 오판해 가짜 수익이 쌓여 실제와 크게 어긋났다(12/24: 장부 +5,371원 vs 실제 약 -2,700원).
+    // 주말/공휴일엔 job_balance가 안 돌아 account가 마지막 거래일 값에 멈춰 있으므로
+    // 그 날의 최종 당일손익이 그대로 표시된다.
+    const dayPnl  = (typeof account.day_pnl === 'number') ? account.day_pnl : 0;
+    const dayRet  = (typeof account.day_ret === 'number') ? account.day_ret
+                  : (account.total_eval > 0 ? (dayPnl / account.total_eval * 100) : 0);
     const dayPnlColor = dayPnl >= 0 ? '#16a34a' : '#dc2626';
     const dayRetColor = dayRet >= 0 ? '#16a34a' : '#dc2626';
 
