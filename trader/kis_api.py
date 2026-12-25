@@ -409,6 +409,29 @@ def get_price(ticker: str) -> dict:
     return data["output"]
 
 
+def get_daily_closes(ticker: str, start: str, end: str) -> dict:
+    """기간 내 일별 종가(KRX 정규장) {YYYY-MM-DD: 종가}. start/end: YYYYMMDD.
+    과거 일별 손익 재계산(backfill_day_pnl.py)용. 실패 시 예외."""
+    resp = _api_get(
+        f"{BASE_URL}/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+        headers=_headers("FHKST03010100"),
+        params={"fid_cond_mrkt_div_code": "J", "fid_input_iscd": ticker,
+                "fid_input_date_1": start, "fid_input_date_2": end,
+                "fid_period_div_code": "D", "fid_org_adj_prc": "1"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("rt_cd") != "0":
+        raise RuntimeError(f"일별시세 조회 실패({ticker}): {data.get('msg1')}")
+    out = {}
+    for r in data.get("output2", []):
+        d, c = r.get("stck_bsop_date"), r.get("stck_clpr")
+        if d and c:
+            out[f"{d[:4]}-{d[4:6]}-{d[6:]}"] = int(float(c))
+    return out
+
+
 def get_avg_daily_volume(ticker: str, days: int = 10) -> float | None:
     """최근 days거래일의 일별 거래량 평균.
     스캘핑 극단적 거래량 급증 판정(2026-08-13 사용자 요청)의 절대 기준치로 사용 —

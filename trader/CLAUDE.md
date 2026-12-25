@@ -338,3 +338,7 @@ sudo systemctl restart coin-daemon
 - **프런트**: 대시보드 "당일 손익/수익률"은 `account.day_pnl` 사용, 자동주식매매 탭 일별 카드는 장부 순수익 아래에 "실제 체결 기준 당일손익" 병기(history가 쌓인 날짜부터).
 - **테스트**: `trader/test_stock_grid.py` (16건, `python3 -m unittest test_stock_grid`). 12/24 실데이터 재현 시 당일손익 -2,677원.
 - **Gist 데이터 조치(운영 로그)**: 12/22~12/24 과거 장부(`trade_history`)의 가짜 수익은 정정하지 않음(어느 건이 가짜인지 특정 불가). 12/24 15:04 생성 활성 잡에 `auto_reinit_minutes: 10` 추가(이탈 재설정 켜기).
+
+### 2026-12-26 (추가) 일별 손익 카드 재계산
+- `job_balance.analyze_day()`가 당일손익과 체결쌍(FIFO, 전일 보유분은 전일종가 기준)을 함께 계산해 `account_balance.json`의 `day_pnl_history`(90일)·`day_detail_history`(5일)에 매 분 기록. 프런트 `atCalcDayProfit`은 체결쌍이 있는 날짜는 장부 대신 이를 사용.
+- 과거분은 `trader/backfill_day_pnl.py 20261208 --write`로 1회 보정(12/11~12/24, KRX 종가 기준). 결과: 12/24 -2,677 / 12/23 +820 / 12/22 -1,055 (장부는 +5,371 / +17,848 / +223).

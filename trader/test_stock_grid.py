@@ -236,5 +236,28 @@ class TestDayPnl(unittest.TestCase):
         self.assertAlmostEqual(pnl, expected, places=3)
 
 
+class TestDayDetail(unittest.TestCase):
+    def test_pairs_plus_unrealized_equals_total(self):
+        """전일 보유 1주(전일종가 100,000) + 당일 매수 1주(102,000) → 매도 1주(103,000), 장마감 보유 1주(시세 104,000)."""
+        execs = [dict(ex_row("B1", "BUY", 102000), time="090000"), dict(ex_row("S1", "SELL", 103000), time="100000")]
+        holdings = [{"ticker": "034020", "qty": 1, "eval_price": 104000, "prev_close": 100000}]
+        total, rows = job_balance.analyze_day(holdings, execs)
+        sf, bf = kis_api.SELL_FEE, kis_api.BUY_FEE
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][3], 100000)                      # 전일 보유분(전일종가)과 먼저 짝
+        realized = sum(r[7] for r in rows)
+        unrealized = 104000 - 102000 * (1 + bf)                   # 남은 당일 매수분
+        self.assertAlmostEqual(total, realized + unrealized, delta=1)
+        self.assertAlmostEqual(total, 103000 * (1 - sf) - 102000 * (1 + bf) + 104000 - 100000, places=3)
+
+    def test_pair_fields(self):
+        execs = [dict(ex_row("B1", "BUY", 10000, 2, "111111"), time="091500"),
+                 dict(ex_row("S1", "SELL", 10100, 2, "111111"), time="101500")]
+        total, rows = job_balance.analyze_day([], execs)
+        self.assertEqual(rows[0][:7], ["111111", "두산에너빌리티", 2, 10000, 10100, "09:15", "10:15"])
+        self.assertAlmostEqual(rows[0][7], round((10100 * (1 - kis_api.SELL_FEE) - 10000 * (1 + kis_api.BUY_FEE)) * 2), delta=1)
+        self.assertAlmostEqual(total, rows[0][7], delta=1)
+
+
 if __name__ == "__main__":
     unittest.main()

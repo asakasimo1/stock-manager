@@ -75,21 +75,28 @@ def _sync_positions(holdings: list):
         logger.info("포지션 동기화: 변경 없음 (%d종목 일치)", len(kis_tickers))
 
 
-def calc_day_pnl(holdings: list, executions: list) -> float:
-    """당일손익 — 실제 체결(KIS 일별체결내역) 기준 현금흐름 방식 (2026-12-26).
+def analyze_day(holdings: list, executions: list, prev_close_map: dict = None):
+    """하루치 손익 분석 → (당일손익 합계, 실현 체결쌍 목록).
 
-    종목별: (당일 매도대금 - 매도수수료/세금) - (당일 매수대금 + 매수수수료)
-            + 보유 평가금액(현재가) - 당일 시작 보유 평가금액(전일종가)
-    체결이 없는 보유종목은 (전일대비증감 × 수량). 입출금과 무관하고, 그리드 장부
-    (trade_history)에 의존하지 않는다 — 장부는 체결 오판으로 가짜 수익이 쌓였었다
-    (12/24: 장부 +5,371원 vs 실제 체결 기준 약 -2,700원).
+    당일손익 — 실제 체결(KIS 일별체결내역) 기준 현금흐름 방식 (2026-12-26).
+      종목별: (당일 매도대금 - 매도수수료/세금) - (당일 매수대금 + 매수수수료)
+              + 보유 평가금액(현재가) - 당일 시작 보유 평가금액(전일종가)
+      체결이 없는 보유종목은 (전일대비증감 × 수량). 입출금과 무관하고 그리드 장부
+      (trade_history)에 의존하지 않는다 — 장부는 체결 오판으로 가짜 수익이 쌓였었다
+      (12/24: 장부 +5,371원 vs 실제 체결 기준 약 -2,700원).
+    체결쌍 — 매도 체결을 FIFO로 매수(당일 매수 또는 전일 보유분=전일종가 기준)와 짝지은
+      실현손익. [종목, 종목명, 수량, 매수가, 매도가, 매수시각, 매도시각, 손익].
+    holdings: 장마감 시점 보유(ticker, qty, eval_price, prev_close). prev_close_map: 보유 안 하는
+      종목의 전일종가(없으면 get_price로 조회, 실패 시 마지막 체결가).
     """
     sf, bf = kis_api.SELL_FEE, kis_api.BUY_FEE
+    prev_close_map = prev_close_map or {}
     held = {h["ticker"]: h for h in holdings}
+    execs = sorted(executions, key=lambda e: (e.get("time", ""), e["order_no"]))
     by: dict = {}
-    for ex in executions:
+    for ex in execs:
         d = by.setdefault(ex["ticker"], {"buy_q": 0, "sell_q": 0, "buy_amt": 0.0, "sell_amt": 0.0,
-                                         "last_price": ex["price"]})
+                                         "last_price": ex["price"], "name": ex.get("name", "")})
         amt = ex["price"] * ex["qty"]
         if ex["side"] == "BUY":
             d["buy_q"] += ex["qty"]; d["buy_amt"] += amt
@@ -98,16 +105,20 @@ def calc_day_pnl(holdings: list, executions: list) -> float:
         d["last_price"] = ex["price"]
 
     total = 0.0
+    rows = []
     for t, h in held.items():
         if t not in by:
-            total += h.get("bfdy_close_diff", 0) * h["qty"]
+            total += h.get("bfdy_close_diff", 0) * h["qty"] if "bfdy_close_diff" in h \
+                else (h["eval_price"] - h.get("prev_close", h["eval_price"])) * h["qty"]
     for t, d in by.items():
         h = held.get(t)
         end_q = h["qty"] if h else 0
         mark = h["eval_price"] if h else 0
         start_q = end_q - d["buy_q"] + d["sell_q"]
-        if h:
+        if h and (h.get("prev_close") or "bfdy_close_diff" in h):
             prev = h.get("prev_close") or (h["eval_price"] - h.get("bfdy_close_diff", 0))
+        elif prev_close_map.get(t):
+            prev = prev_close_map[t]
         elif start_q > 0:
             try:
                 prev = int(float(kis_api.get_price(t).get("stck_sdpr") or 0)) or d["last_price"]
@@ -119,7 +130,33 @@ def calc_day_pnl(holdings: list, executions: list) -> float:
             logger.warning("당일손익: %s 시작 보유수량 추정 %d주(음수) — 체결/잔고 시차 가능", t, start_q)
         net = d["sell_amt"] * (1 - sf) - d["buy_amt"] * (1 + bf)
         total += net + end_q * mark - start_q * prev
-    return total
+
+        # 체결쌍(FIFO) — 전일 보유분은 전일종가를 매수가로 본다(위 합계식과 동일한 기준)
+        lots = [[prev, max(start_q, 0), "", False]] if start_q > 0 else []
+        for ex in execs:
+            if ex["ticker"] != t:
+                continue
+            hhmm = ex.get("time", "")[:4]
+            hhmm = f"{hhmm[:2]}:{hhmm[2:]}" if len(hhmm) == 4 else ""
+            if ex["side"] == "BUY":
+                lots.append([ex["price"], ex["qty"], hhmm, True])
+                continue
+            need = ex["qty"]
+            while need > 0 and lots:
+                lot = lots[0]
+                q = min(need, lot[1])
+                cost = lot[0] * (1 + bf) if lot[3] else lot[0]
+                rows.append([t, d["name"], q, int(lot[0]), ex["price"], lot[2], hhmm,
+                             round((ex["price"] * (1 - sf) - cost) * q)])
+                lot[1] -= q; need -= q
+                if lot[1] == 0:
+                    lots.pop(0)
+    rows.sort(key=lambda r: (r[6], r[5]))
+    return total, rows
+
+
+def calc_day_pnl(holdings: list, executions: list) -> float:
+    return analyze_day(holdings, executions)[0]
 
 
 def _reconcile_trades(executions=None):
@@ -189,8 +226,10 @@ def main():
             executions = kis_api.get_daily_executions()
         except Exception as e:
             logger.warning("일별체결조회 실패 — 당일손익은 보유종목 전일대비만으로 계산: %s", e)
+        day_rows = None
         if executions is not None:
-            daily_pnl = round(calc_day_pnl(bal["holdings"], executions), 0)
+            _pnl, day_rows = analyze_day(bal["holdings"], executions)
+            daily_pnl = round(_pnl, 0)
         else:
             daily_pnl = round(sum(h.get("bfdy_close_diff", 0) * h["qty"] for h in bal["holdings"]), 0)
         bfdy_total_eval = bal.get("bfdy_total_eval", 0)
@@ -225,14 +264,18 @@ def main():
             ],
             "pending_orders": pending_orders,
         }
-        # 날짜별 실제 체결 기준 당일손익 이력 (프런트 일별 카드가 장부 대신 참고) — 최근 90일
+        # 날짜별 실제 체결 기준 당일손익 이력(최근 90일) + 체결쌍 상세(최근 5일) — 프런트 일별 카드용
         try:
             prev_acc = gist_writer._read_gist_file("account_balance.json") or {}
             hist = dict(prev_acc.get("day_pnl_history") or {})
+            detail = dict(prev_acc.get("day_detail_history") or {})
         except Exception:
-            hist = {}
+            hist, detail = {}, {}
         hist[today_str] = daily_pnl
+        if day_rows is not None:
+            detail[today_str] = day_rows
         account_data["day_pnl_history"] = {k: hist[k] for k in sorted(hist)[-90:]}
+        account_data["day_detail_history"] = {k: detail[k] for k in sorted(detail)[-5:]}
         ok = gist_writer._write_gist({"account_balance.json": account_data})
         logger.info("잔고 Gist 업데이트 %s — 보유 %d종목  당일손익 %s원 (%+.2f%%)  미체결 %d건",
                     "완료" if ok else "실패", len(bal["holdings"]), f"{daily_pnl:+,.0f}", day_ret, len(pending_orders))
