@@ -19,7 +19,7 @@ Upbit API 모듈 — Upbit Open API 연동
 
 import os, uuid, hashlib, time, logging
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlencode
+from urllib.parse import urlencode, unquote
 
 import jwt
 import requests
@@ -496,6 +496,85 @@ def get_order_detail(order_uuid: str) -> dict:
         "avg_price":        avg_price,
         "filled_at":        filled_at or data.get("created_at", ""),
     }
+
+
+def _auth_header_decoded(query_params: dict) -> dict:
+    """query_hash 를 '디코딩된' 쿼리 문자열로 계산하는 인증 헤더 — start_time 처럼 ':' 등이 들어간 값을
+    넘길 때 필요하다(업비트는 디코딩된 문자열 기준으로 검증). 기본 _auth_header 는 URL 인코딩된 문자열로
+    해시해서 이런 값에서 invalid_query_payload(401)가 난다."""
+    payload = {"access_key": ACCESS_KEY, "nonce": str(uuid.uuid4())}
+    if query_params:
+        m = hashlib.sha512()
+        m.update(unquote(urlencode(query_params)).encode())
+        payload["query_hash"] = m.hexdigest()
+        payload["query_hash_alg"] = "SHA512"
+    return {"Authorization": "Bearer " + jwt.encode(payload, SECRET_KEY, algorithm="HS256")}
+
+
+def get_closed_orders_range(state: str, start: datetime, end: datetime) -> list:
+    """주문 생성시각이 start~end(최대 7일)인 종료 주문(원본 dict) — state='done'|'cancel'.
+    cancel 도 executed_volume>0 일 수 있다(시장가 매수는 체결 뒤 cancel 로 끝남). 체결분만 반환."""
+    out = []
+    params = {"state": state,
+              "start_time": start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "end_time": end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "limit": 1000, "order_by": "asc"}
+    resp = _session.get(f"{BASE_URL}/orders/closed", params=params,
+                        headers=_auth_header_decoded(params), timeout=15)
+    if not resp.ok:
+        raise RuntimeError(f"종료주문 조회 실패: HTTP {resp.status_code} {resp.text[:200]}")
+    for o in resp.json():
+        if float(o.get("executed_volume") or 0) > 0:
+            out.append(o)
+    return out
+
+
+def get_pending_orders_raw() -> list:
+    """미체결(wait) 주문 원본 dict (부분체결 확인용)."""
+    params = {"state": "wait", "order_by": "desc"}
+    resp = _session.get(f"{BASE_URL}/orders", params=params, headers=_auth_header(params), timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_order_fills(order_uuid: str) -> list:
+    """주문 1건의 실제 체결 목록(trades) — 수수료(paid_fee)를 체결대금 비례로 나눠 각 체결에 붙인다.
+    반환: [{uuid, ticker, side 'BUY'|'SELL', price, qty, fee, epoch}]  (epoch=체결 시각 UTC 초)"""
+    params = {"uuid": order_uuid}
+    r = _session.get(f"{BASE_URL}/order", params=params, headers=_auth_header(params), timeout=10)
+    r.raise_for_status()
+    d = r.json()
+    trades = d.get("trades") or []
+    side = "BUY" if d.get("side") == "bid" else "SELL"
+    funds = sum(float(t.get("funds") or float(t.get("price", 0)) * float(t.get("volume", 0))) for t in trades)
+    fee_total = float(d.get("paid_fee") or 0)
+    out = []
+    for t in trades:
+        f = float(t.get("funds") or float(t.get("price", 0)) * float(t.get("volume", 0)))
+        fee = fee_total * f / funds if funds > 0 and fee_total > 0 else f * BUY_FEE
+        ts = datetime.fromisoformat(t["created_at"])
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        out.append({"uuid": order_uuid, "ticker": d.get("market", ""), "side": side,
+                    "price": float(t["price"]), "qty": float(t["volume"]), "fee": fee,
+                    "epoch": ts.timestamp()})
+    return out
+
+
+def get_candle_close_before(market: str, when: datetime):
+    """when 시각 직전 1분봉 종가(= when 시점 가격). 없으면 None."""
+    params = {"market": market, "to": when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "count": 1}
+    for attempt in range(4):             # 공개 시세 API 는 초당 10회 제한 — 429 면 잠깐 쉬고 재시도
+        r = _session.get(f"{BASE_URL}/candles/minutes/1", params=params, timeout=10)
+        if r.status_code == 429:
+            time.sleep(0.5 * (attempt + 1))
+            continue
+        if not r.ok:
+            return None
+        time.sleep(0.12)
+        c = r.json()
+        return float(c[0]["trade_price"]) if c else None
+    return None
 
 
 def get_order(order_uuid: str) -> dict:

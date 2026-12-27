@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 import upbit_api
 import gist_writer
+import coin_pnl
 
 load_dotenv()
 KST = timezone(timedelta(hours=9))
@@ -23,6 +24,8 @@ def _reconcile_trades():
     있었음(2026-08-10 확인)."""
     try:
         orders = upbit_api.get_closed_orders(state="done", limit=100)
+        # 시장가 매수는 체결된 뒤 state=cancel 로 끝난다(잔여 예약금 취소) — done 만 보면 통째로 누락(2026-12-27 확인)
+        orders += upbit_api.get_closed_orders(state="cancel", limit=100)
     except Exception as e:
         logger.warning("업비트 체결조회 실패, 거래내역 반영 건너뜀: %s", e)
         return
@@ -93,10 +96,25 @@ def run():
         except Exception as e:
             logger.warning("미체결 주문 조회 실패: %s", e)
             bal["pending_orders"] = []
+        # 당일손익 — 주식(job_balance.analyze_day)과 같은 방식: 업비트 실제 체결 기준 현금흐름 + 보유 평가변동
+        # (2026-12-27). 예전 /api/coin-today 는 잡 장부의 '매도 실현손익'만 합산해 수동주문·미실현·
+        # 수수료가 빠져 있었다. 날짜별 이력은 이전 coin_account.json 에서 이어받는다.
+        prev = None
+        try:
+            prev = gist_writer._read_gist_file("coin_account.json")
+            bal.update(coin_pnl.compute_today_and_yesterday(
+                bal["holdings"], prev if isinstance(prev, dict) else {}))
+        except Exception as e:
+            logger.warning("코인 당일손익 계산 실패(잔고만 갱신): %s", e)
+            if isinstance(prev, dict):   # 실패해도 기존 이력은 유지
+                for k in ("day_pnl", "day_pnl_basis", "day_pnl_history", "day_detail_history", "day_pnl_final"):
+                    if k in prev:
+                        bal[k] = prev[k]
         ok  = gist_writer._write_gist({"coin_account.json": bal})
-        logger.info("코인 잔고 Gist 업데이트 %s — KRW %s원  보유 %d종  미체결 %d건",
+        logger.info("코인 잔고 Gist 업데이트 %s — KRW %s원  보유 %d종  미체결 %d건  당일손익 %s원",
                     "완료" if ok else "실패",
-                    f"{bal['krw']:,.0f}", len(bal['holdings']), len(bal.get("pending_orders", [])))
+                    f"{bal['krw']:,.0f}", len(bal['holdings']), len(bal.get("pending_orders", [])),
+                    f"{bal['day_pnl']:+,}" if isinstance(bal.get("day_pnl"), (int, float)) else "-")
     except Exception as e:
         logger.error("코인 잔고 업데이트 실패: %s", e)
 

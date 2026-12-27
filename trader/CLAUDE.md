@@ -346,3 +346,18 @@ sudo systemctl restart coin-daemon
 ### 2026-12-26 두산에너빌리티 그리드 잡 정리 (Gist 직접 수정 · 운영 로그)
 - [2026-12-26 01:20 KST] `stock_grid_jobs.json` — 사용자가 옛 잡(12/24 15:04 생성, 간격 1%)을 중지하고 1.5% 새 잡(01:11 생성, 범위 53,400~56,700, 이탈재설정 5분)을 만들었는데, 주말엔 데몬이 `stopping`을 처리하지 않아 옛 잡이 중지 안 됨. 옛 잡은 `stopping` 유지(월요일 08:00 중지), 새 잡엔 옛 잡의 `grids`를 복사하고 `status=reinit`로 설정 → 월요일 08:00에 보유 2주(sell_waiting)를 이월받아 매도 재등록 + 매수 격자 구성(모의 실행으로 확인). 같은 종목에 활성 잡이 2개가 되지 않게 주의(중간에 옛 잡을 reinit로 잘못 바꿨다가 즉시 원복, 데몬 처리 전).
 - [2026-12-26 01:49 KST] 옛 잡(12/24 생성)의 `auto_reinit_minutes: 10` 추가는 위 정리로 무의미해짐(중지 예정).
+
+
+## 2026-12-27 코인 점검 + 코인 일일손익을 주식 방식으로 (작성: Claude, Mac) — Claude↔Codex 공유 기록
+
+- **점검 결과(고장 아님)**: `coin-daemon`은 12/26 01:14부터 정상 구동(30초 주기, 오류 0, 잔고 5분 갱신 정상). 그런데 **매매할 잡이 하나도 없다** — `coin_grid_jobs.json` 비어 있음(최소 12/22 로그부터 "등록된 그리드 잡 없음"), `coin_buy_jobs`는 3건 모두 cancelled, `coin_sell_jobs`는 done/cancelled뿐. 업비트 체결 기록상 마지막 그리드 체결은 **9/26 00:59**, 그 뒤 체결은 11/03 수동 시장가 매수 1건뿐. `scalp_control.json`의 `coin_enabled=false`(스캘핑 코인 꺼짐, 리플 스캘핑 잡 1개는 active/watching 상태로 대기), 자동발굴 설정은 enabled 이지만 컨트롤 스위치가 우선.
+- 계좌 현황(12/27): 리플 124.62개 평단 2,022원 / 현재 약 1,090원(-46%), 현금 94원. **9/23에 낸 리플 매도 지정가 2,197원×45.98개가 아직 미체결로 남아 있음**(물량 일부가 잠김).
+- **코인 일일손익 수정**: 예전 `/api/coin-today`는 잡 장부(매수/매도잡·그리드 trade_history·스캘핑 trade_log)의 '매도 실현손익'만 합산 → 수동 주문·보유 평가변동·수수료가 빠지고 그리드 장부 오판 위험이 주식과 같았음. 주식(`job_balance.analyze_day`)과 같은 방식으로 교체:
+  - 새 모듈 `coin_pnl.py`: 업비트 실제 체결(`/orders/closed` done+cancel, 주문 상세 trades, 실제 `paid_fee`)로 KST 달력일 기준 `당일손익 = 종목별(매도대금-수수료 - 매수대금-수수료) + 마감수량×마감가 - 시작수량×시작가(전날 24:00 1분봉 종가)`, 체결쌍은 FIFO(전일 보유분은 시작가 기준).
+  - `job_coin_balance.run()`(5분 주기)이 `coin_account.json`에 `day_pnl`, `day_pnl_basis`, `day_pnl_history`(90일), `day_detail_history`(5일), `day_pnl_final` 기록. 어제 값은 날짜가 바뀐 뒤 마감가로 1회 확정. 체결 조회 실패 시 `holdings_only`(보유 가격변동만)로 표시하고 어제 확정은 건너뜀.
+  - `upbit_api.py`: `_auth_header_decoded`(start_time 등 ':' 포함 쿼리의 query_hash 는 **디코딩된 문자열 기준**이어야 함 — 기본 `_auth_header`로는 401), `get_closed_orders_range`, `get_order_fills`, `get_candle_close_before`(429 재시도).
+  - `job_coin_balance._reconcile_trades`가 state=done만 봐서 **시장가 매수(체결 뒤 cancel로 끝남)가 거래내역에서 누락**되던 것도 cancel 체결분 포함하도록 수정.
+  - 프런트: 대시보드 코인 당일손익은 `coin_account.day_pnl`, 자동코인매매 탭 일별 카드는 `day_pnl_history` 기반(실현손익/체결/당일손익). 값이 없는 날짜는 예전 API 폴백.
+  - 과거분: `python3 backfill_coin_day_pnl.py 20261101 --write` (1회성, 마감 보유수량은 현재 보유에서 체결을 거꾸로 되돌려 구함).
+  - 한계: 코인 **입출고(체결이 아닌 이동)** 는 반영 못 함, 보유 변화가 입출고 때문이면 그 날 값이 틀릴 수 있음. 조회 범위는 주문 생성시각 기준 시작일-7일.
+- **테스트**: `test_coin_pnl.py` (8건, `python3 -m unittest test_coin_pnl`). VM 실데이터 드라이런: 12/27 +623~748원, 12/26 -1,495원 (리플 124.6개 가격변동과 일치).

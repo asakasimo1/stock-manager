@@ -35,7 +35,27 @@ async function initCoinTrade() {
 }
 
 // ── 일별 손익 현황 ────────────────────────────────────────────
+// 2026-12-27 — 업비트 실제 체결 기준 일일손익(VM job_coin_balance → coin_pnl.analyze_day)이 있으면 그걸 쓴다.
+// 예전 /api/coin-today 는 잡 장부의 '매도 실현손익'만 합산해 수동주문·보유평가변동·수수료가 빠져 있었다.
+// 체결쌍 행: [종목, 종목명, 수량, 매수가, 매도가, 매수시각, 매도시각, 손익]
+function ctExecDay(dateStr) {
+  const hist = _ctAccount && _ctAccount.day_pnl_history;
+  if (!hist || typeof hist[dateStr] !== 'number') return null;
+  const pairs = (_ctAccount.day_detail_history && _ctAccount.day_detail_history[dateStr]) || [];
+  const sells = pairs.map(r => ({
+    name: r[1] || r[0], ticker: r[0], qty: r[2], buyPrice: r[3], sellPrice: r[4],
+    profit: r[7], time: r[6] || '', buyTime: r[5] || null, source: 'exec',
+  }));
+  return {
+    date: dateStr, source: 'exec', dayPnl: hist[dateStr], sells, buys: [],
+    netProfit: sells.reduce((s, o) => s + (o.profit ?? 0), 0),
+  };
+}
+
 async function ctFetchDay(date) {
+  const kstToday = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+  const ex = ctExecDay(date === null ? kstToday : date);
+  if (ex) return ex;
   const url = date === null ? '/api/coin-today' : `/api/coin-date?date=${date}`;
   try {
     const r = await fetch(url);
@@ -56,6 +76,10 @@ function ctRenderDailyCard(data, idx) {
   const net    = data.netProfit || 0;
   const netCls = net > 0 ? '#22c55e' : net < 0 ? '#ef4444' : 'var(--muted)';
   const netStr = (net >= 0 ? '+' : '') + net.toLocaleString() + '원';
+  const isExec = data.source === 'exec';
+  const dp     = isExec ? Math.round(data.dayPnl || 0) : 0;
+  const dpCls  = dp > 0 ? '#22c55e' : dp < 0 ? '#ef4444' : 'var(--muted)';
+  const dpStr  = (dp >= 0 ? '+' : '') + dp.toLocaleString() + '원';
   const buyCnt  = data.buys?.length  || 0;
   const sellCnt = data.sells?.length || 0;
   const fee     = data.totalFee || 0;
@@ -65,6 +89,16 @@ function ctRenderDailyCard(data, idx) {
   if (buyCnt > 0) txStr += ` · 매수 ${buyCnt}건`;
   if (pending > 0) txStr += ` <span style="font-size:10px;font-weight:600;color:#f59e0b">(미매도 ${pending})</span>`;
 
+  const thirdCol = isExec
+    ? `<div style="text-align:center">
+        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">당일손익</div>
+        <div style="font-size:17px;font-weight:800;color:${dpCls}">${dpStr}</div>
+      </div>`
+    : `<div style="text-align:center">
+        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">수수료</div>
+        <div style="font-size:17px;font-weight:800;color:var(--muted)">${fee.toLocaleString()}원</div>
+      </div>`;
+  if (isExec) txStr = `매도 ${sellCnt}건`;
   card.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
       <div style="text-align:center">
@@ -75,11 +109,9 @@ function ctRenderDailyCard(data, idx) {
         <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">체결</div>
         <div style="font-size:13px;font-weight:700;color:var(--text);line-height:1.4">${txStr}</div>
       </div>
-      <div style="text-align:center">
-        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">수수료</div>
-        <div style="font-size:17px;font-weight:800;color:var(--muted)">${fee.toLocaleString()}원</div>
-      </div>
+      ${thirdCol}
     </div>
+    ${isExec ? '<div style="margin-top:6px;font-size:10px;color:var(--muted);text-align:right">당일손익 = 업비트 체결 기준 + 보유 평가변동(전날 24시 대비), 수수료 반영</div>' : ''}
     ${(buyCnt + sellCnt) > 0 ? `
     <div id="ct-day-detail-${idx}" style="display:none;margin-top:10px">
       <div style="overflow-x:auto;border-radius:8px;border:1px solid var(--border)">
@@ -100,7 +132,7 @@ function ctRenderDailyCard(data, idx) {
               const pCls      = !hasProfit ? 'var(--muted)' : pRounded > 0 ? '#22c55e' : pRounded < 0 ? '#ef4444' : 'var(--muted)';
               const pStr      = hasProfit ? `${pRounded >= 0 ? '+' : ''}${pRounded.toLocaleString()}원` : '<span style="font-size:10px">매수가 미기록</span>';
               const isGrid    = o.source === 'grid';
-              const isLoss    = hasProfit && pRounded < 0;
+              const isLoss    = hasProfit && pRounded < 0 && o.source !== 'exec';
               const sellLabel = isLoss ? '손절' : '매도';
               const sellColor = isLoss ? '#ef4444' : (isGrid ? '#3b82f6' : '#22c55e');
               const buyPriceStr = o.buyPrice ? `${Math.round(o.buyPrice).toLocaleString()}원` : '—';
