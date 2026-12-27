@@ -361,3 +361,4 @@ sudo systemctl restart coin-daemon
   - 과거분: `python3 backfill_coin_day_pnl.py 20261101 --write` (1회성, 마감 보유수량은 현재 보유에서 체결을 거꾸로 되돌려 구함).
   - 한계: 코인 **입출고(체결이 아닌 이동)** 는 반영 못 함, 보유 변화가 입출고 때문이면 그 날 값이 틀릴 수 있음. 조회 범위는 주문 생성시각 기준 시작일-7일.
 - **테스트**: `test_coin_pnl.py` (8건, `python3 -m unittest test_coin_pnl`). VM 실데이터 드라이런: 12/27 +623~748원, 12/26 -1,495원 (리플 124.6개 가격변동과 일치).
+- **배포 완료(12/27 18:0x, 사용자 허가)**: push `388c4cf` → VM pull → `coin-daemon`만 재시작(stock/scalp 데몬은 그대로) → `backfill_coin_day_pnl.py 20261101 --write`(11/01~12/27, 57일) → Vercel `./deploy.sh`(hsk-stockmanager 별칭 재지정). 확인: 재시작 후 5분 주기 갱신에서도 이력 57일 유지, `day_pnl` 실시간 갱신, 라이브 사이트 JS 반영. 코인 잡은 여전히 없음(매매 재개는 사용자 결정 대기).
