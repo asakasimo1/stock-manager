@@ -1,103 +1,82 @@
 """
-coin_pnl.py 회귀 테스트 (2026-12-27) — 코인 일일손익을 주식처럼 '체결 기준 현금흐름 + 보유 평가변동'으로.
+coin_pnl.py 회귀 테스트 (2026-12-28) — 매도 완료분의 실현손익만, 이동평균 원가, 수수료 차감.
 실행: python3 -m unittest test_coin_pnl -v
 """
+import tempfile
 import unittest
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import coin_pnl
 
 KST = timezone(timedelta(hours=9))
+D = "2026-12-28"
 
 
-def T(side, price, qty, hh, mm=0, fee_rate=0.0005, tk="KRW-XRP", day=(2026, 12, 27)):
-    return {"ticker": tk, "side": side, "price": price, "qty": qty,
-            "fee": price * qty * fee_rate, "ts": datetime(*day, hh, mm, tzinfo=KST)}
+def F(side, price, qty, hh, uid=None, fee_rate=0.0005, tk="KRW-XRP", day=28):
+    return {"uuid": uid or f"{side}{day}{hh}{tk}", "ticker": tk, "side": side, "price": price, "qty": qty,
+            "fee": price * qty * fee_rate, "epoch": datetime(2026, 12, day, hh, tzinfo=KST).timestamp()}
 
 
-class TestAnalyzeDay(unittest.TestCase):
-    def test_no_trades_is_price_change_only(self):
-        pnl, rows, sq = coin_pnl.analyze_day([], {"KRW-XRP": 100.0}, {"KRW-XRP": 1100.0}, {"KRW-XRP": 1000.0})
-        self.assertAlmostEqual(pnl, 10000)
-        self.assertEqual(rows, [])
-        self.assertAlmostEqual(sq["KRW-XRP"], 100.0)
+class TestRealized(unittest.TestCase):
+    def test_buy_only_is_not_counted(self):
+        self.assertEqual(coin_pnl.realized_by_day([F("BUY", 1000, 10, 9)]), {})
 
-    def test_buy_then_sell_same_day_matches_cash_flow(self):
-        # 시작 0개. 1000원에 10개 매수 → 1100원에 10개 매도. 마감 0개.
-        trades = [T("BUY", 1000, 10, 9), T("SELL", 1100, 10, 15)]
-        pnl, rows, _ = coin_pnl.analyze_day(trades, {}, {}, {"KRW-XRP": 1000.0})
-        fee = 1000 * 10 * 0.0005 + 1100 * 10 * 0.0005
-        self.assertAlmostEqual(pnl, 1100 * 10 - 1000 * 10 - fee)
+    def test_sell_is_net_of_both_fees(self):
+        rows = coin_pnl.realized_by_day([F("BUY", 1000, 10, 9), F("SELL", 1100, 10, 15)])[D]
+        self.assertEqual(rows[0][7], round(11000 - 5.5 - 10000 - 5))
+        self.assertEqual(rows[0][8], round(10.5))
+        self.assertEqual(rows[0][6], "15:00")
+
+    def test_carried_position_uses_purchase_price_and_moving_average(self):
+        fills = [F("BUY", 1000, 10, 9, day=1), F("BUY", 2000, 10, 9, day=2), F("SELL", 1600, 5, 10, fee_rate=0)]
+        rows = coin_pnl.realized_by_day(fills)[D]
+        self.assertEqual(rows[0][3], 1500)
+        # 남은 20개 원가 30000 + 매수수수료 15 중 1/4 = 7503.75
+        self.assertEqual(rows[0][7], round(8000 - 7500 - 3.75))
+
+    def test_fills_of_one_order_are_one_row(self):
+        fills = [F("BUY", 100, 10, 9, fee_rate=0), F("SELL", 110, 4, 10, uid="o", fee_rate=0),
+                 F("SELL", 120, 6, 10, uid="o", fee_rate=0)]
+        rows = coin_pnl.realized_by_day(fills)[D]
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][5:7], ["09:00", "15:00"])
-        self.assertEqual(rows[0][7], round(pnl))
+        self.assertEqual((rows[0][2], rows[0][4], rows[0][7]), (10, 116, 160))
 
-    def test_carried_position_sold_uses_start_price(self):
-        # 어제부터 10개 보유(시작가 1000). 오늘 1050에 4개 매도, 6개 남음(마감가 1040).
-        trades = [T("SELL", 1050, 4, 10)]
-        pnl, rows, sq = coin_pnl.analyze_day(trades, {"KRW-XRP": 6.0}, {"KRW-XRP": 1040.0}, {"KRW-XRP": 1000.0})
-        sell_fee = 1050 * 4 * 0.0005
-        expected = (1050 * 4 - sell_fee) + 6 * 1040 - 10 * 1000
-        self.assertAlmostEqual(pnl, expected)
-        self.assertAlmostEqual(sq["KRW-XRP"], 10.0)
-        self.assertEqual(rows[0][3], 1000)        # 전일 보유분은 시작가가 매수가
-        self.assertEqual(rows[0][7], round((1050 - 1050 * 0.0005 - 1000) * 4))
+    def test_unknown_cost_quantity_is_excluded(self):
+        fills = [F("BUY", 100, 5, 9, fee_rate=0), F("SELL", 110, 8, 10, fee_rate=0)]
+        rows = coin_pnl.realized_by_day(fills)[D]
+        self.assertEqual((rows[0][2], rows[0][7]), (5, 50))
+        self.assertEqual(coin_pnl.realized_by_day([F("SELL", 110, 8, 10)]), {})
 
-    def test_buy_only_day_counts_mark_to_market(self):
-        trades = [T("BUY", 1000, 10, 9)]
-        pnl, rows, sq = coin_pnl.analyze_day(trades, {"KRW-XRP": 10.0}, {"KRW-XRP": 990.0}, {"KRW-XRP": 1000.0})
-        self.assertAlmostEqual(pnl, 10 * 990 - 1000 * 10 - 1000 * 10 * 0.0005)
-        self.assertEqual(rows, [])
-        self.assertAlmostEqual(sq["KRW-XRP"], 0.0)
-
-    def test_missing_start_price_falls_back_to_first_trade(self):
-        trades = [T("BUY", 1000, 10, 9)]
-        pnl, _, _ = coin_pnl.analyze_day(trades, {"KRW-XRP": 10.0}, {"KRW-XRP": 1000.0}, {})
-        self.assertAlmostEqual(pnl, -5.0)   # 수수료만큼만 손해
-
-    def test_multiple_tickers_sum(self):
-        trades = [T("BUY", 100, 50, 9, tk="KRW-A"), T("SELL", 110, 50, 12, tk="KRW-A")]
-        pnl, rows, _ = coin_pnl.analyze_day(trades, {"KRW-B": 2.0}, {"KRW-B": 500.0},
-                                            {"KRW-A": 100.0, "KRW-B": 480.0})
-        a = 110 * 50 - 100 * 50 - (100 * 50 + 110 * 50) * 0.0005
-        self.assertAlmostEqual(pnl, a + 2 * (500 - 480))
+    def test_summarize_zero_days_and_return(self):
+        days = coin_pnl.realized_by_day([F("BUY", 100, 10, 9, day=20, fee_rate=0),
+                                         F("SELL", 110, 5, 10, day=27, fee_rate=0)])
+        s = coin_pnl.summarize(days, datetime(2026, 12, 28, 12, tzinfo=KST))
+        self.assertEqual((s["pnl_basis"], s["day_pnl"], s["day_ret"]), ("realized", 0, 0.0))
+        self.assertEqual(s["day_pnl_history"]["2026-12-27"], 50)
+        self.assertEqual(list(s["day_detail_history"]), ["2026-12-27"])
+        self.assertEqual(len(s["day_pnl_history"]), 90)
 
 
-class TestComputeTodayAndYesterday(unittest.TestCase):
-    def test_finalizes_yesterday_once_and_keeps_history(self):
-        now = datetime.now(KST)
-        today = now.strftime("%Y-%m-%d"); yday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-        t0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        holdings = [{"ticker": "KRW-XRP", "name": "리플", "qty": 10.0, "cur_price": 1100.0}]
-        # 어제 23시에 1000원에 10개 매수(체결 직후라 어제 시작 보유 0개)
-        y_trade = {"ticker": "KRW-XRP", "side": "BUY", "price": 1000.0, "qty": 10.0, "fee": 5.0,
-                   "ts": t0 - timedelta(hours=1)}
-
-        def px(tk, when):   # 어제 0시 1000, 오늘 0시 1050
-            return 1050.0 if when >= t0 else 1000.0
-
-        prev = {"day_pnl_history": {"2026-01-01": 5}, "day_pnl_final": []}
-        with patch.object(coin_pnl, "fetch_trades", return_value=[y_trade]), \
-             patch.object(coin_pnl, "price_at", side_effect=px):
-            r = coin_pnl.compute_today_and_yesterday(holdings, prev)
-        # 오늘: 체결 없음, 10개 보유 1050→1100 = +500
-        self.assertEqual(r["day_pnl"], 500)
-        self.assertEqual(r["day_pnl_history"][today], 500)
-        # 어제: 매수 1000×10, 수수료 5, 마감(오늘0시)가 1050 → 10*1050 - 10000 - 5 = +495
-        self.assertEqual(r["day_pnl_history"][yday], 495)
-        self.assertIn(yday, r["day_pnl_final"])
-        self.assertEqual(r["day_pnl_history"]["2026-01-01"], 5)
-        self.assertEqual(r["day_pnl_basis"], "exec")
-
-    def test_fetch_failure_falls_back_to_holdings_only(self):
-        holdings = [{"ticker": "KRW-XRP", "name": "리플", "qty": 10.0, "cur_price": 1100.0}]
-        with patch.object(coin_pnl, "fetch_trades", side_effect=RuntimeError("boom")), \
-             patch.object(coin_pnl, "price_at", return_value=1000.0):
-            r = coin_pnl.compute_today_and_yesterday(holdings, {})
-        self.assertEqual(r["day_pnl"], 1000)
-        self.assertEqual(r["day_pnl_basis"], "holdings_only")
-        self.assertEqual(r["day_pnl_final"], [])   # 체결조회 실패 시 어제 확정 안 함
+class TestLedger(unittest.TestCase):
+    def test_market_order_needs_no_detail_call_and_is_cached(self):
+        order = {"uuid": "m1", "market": "KRW-XRP", "side": "bid", "ord_type": "price", "executed_volume": "2",
+                 "executed_funds": "2000", "paid_fee": "1", "created_at": "2026-12-28T09:00:00+09:00"}
+        api = coin_pnl.upbit_api
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(coin_pnl, "LEDGER_FILE", Path(tmp) / "l.json"), \
+             patch.object(coin_pnl, "HISTORY_START", datetime.now(KST) - timedelta(days=1)), \
+             patch.object(coin_pnl, "API_GAP", 0), \
+             patch.object(api, "get_pending_orders_raw", return_value=[]), \
+             patch.object(api, "get_order_fills", side_effect=AssertionError("상세조회 불필요")), \
+             patch.object(api, "get_closed_orders_range",
+                          side_effect=lambda st, s, e: [order] if st == "cancel" else []):
+            first = coin_pnl.sync_ledger()
+            again = coin_pnl.sync_ledger()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first, again)
+        self.assertEqual((first[0]["price"], first[0]["side"]), (1000, "BUY"))
 
 
 if __name__ == "__main__":

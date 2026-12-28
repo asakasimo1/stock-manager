@@ -96,18 +96,14 @@ def run():
         except Exception as e:
             logger.warning("미체결 주문 조회 실패: %s", e)
             bal["pending_orders"] = []
-        # 당일손익 — 주식(job_balance.analyze_day)과 같은 방식: 업비트 실제 체결 기준 현금흐름 + 보유 평가변동
-        # (2026-12-27). 예전 /api/coin-today 는 잡 장부의 '매도 실현손익'만 합산해 수동주문·미실현·
-        # 수수료가 빠져 있었다. 날짜별 이력은 이전 coin_account.json 에서 이어받는다.
-        prev = None
+        # 당일손익 — 매도 완료분의 실현손익만(수수료 차감, 수동주문 포함). 2026-12-28
         try:
-            prev = gist_writer._read_gist_file("coin_account.json")
-            bal.update(coin_pnl.compute_today_and_yesterday(
-                bal["holdings"], prev if isinstance(prev, dict) else {}))
+            bal.update(coin_pnl.compute(bal["holdings"]))
         except Exception as e:
             logger.warning("코인 당일손익 계산 실패(잔고만 갱신): %s", e)
+            prev = gist_writer._read_gist_file("coin_account.json")
             if isinstance(prev, dict):   # 실패해도 기존 이력은 유지
-                for k in ("day_pnl", "day_pnl_basis", "day_pnl_history", "day_detail_history", "day_pnl_final"):
+                for k in ("pnl_basis", "day_pnl", "day_ret", "day_pnl_history", "day_detail_history"):
                     if k in prev:
                         bal[k] = prev[k]
         ok  = gist_writer._write_gist({"coin_account.json": bal})

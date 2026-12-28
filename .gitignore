@@ -19,3 +19,5 @@ __pycache__/
 
 trader/stock_grid_unsaved.json
 trader/coin_grid_unsaved.json
+trader/coin_ledger.json
+trader/coin_ledger.tmp

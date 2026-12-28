@@ -722,7 +722,7 @@ async function renderTraderSummary(trades, account) {
   }
 
   // ── 업비트 계좌 섹션 ────────────────────────────────────
-  // 당일 손익: coin_account.day_pnl (업비트 실제 체결 기준 현금흐름 + 보유 평가변동 — 주식과 같은 방식, 2026-12-27).
+  // 당일 실현손익: coin_account.day_pnl (매도 완료분만, 수수료 차감 — 주식과 같은 기준, 2026-12-28).
   // 이 값이 없으면 /api/coin-today 의 실현손익(잡 장부 기반)으로 폴백.
   const [coinAccount, coinToday] = await Promise.all([
     _fetchCoinAccountCached(),
@@ -733,10 +733,12 @@ async function renderTraderSummary(trades, account) {
     const holdings     = coinAccount.holdings || [];
     const holdingsEval = holdings.reduce((s, h) => s + (h.eval_amount || 0), 0);
     const totalEval     = (coinAccount.krw || 0) + holdingsEval;
-    // 2026-12-27: VM이 업비트 체결 기준(+보유 평가변동, 수수료 반영)으로 계산한 coin_account.day_pnl 우선.
-    // 값이 없을 때(구버전 데이터)만 예전 /api/coin-today 실현손익으로 폴백.
-    const dayPnl        = (typeof coinAccount.day_pnl === 'number') ? coinAccount.day_pnl : (coinToday?.netProfit || 0);
-    const dayRet        = totalEval > 0 ? (dayPnl / totalEval * 100) : 0;
+    // VM이 계산한 실현손익(pnl_basis='realized') 우선, 없으면 /api/coin-today 로 폴백.
+    // 수익률은 매도분 매수원가 대비.
+    const realized      = coinAccount.pnl_basis === 'realized';
+    const dayPnl        = realized ? (coinAccount.day_pnl || 0) : (coinToday?.netProfit || 0);
+    const dayRet        = realized ? (coinAccount.day_ret || 0)
+                        : (totalEval > 0 ? (dayPnl / totalEval * 100) : 0);
     const dayPnlColor   = dayPnl >= 0 ? '#16a34a' : '#dc2626';
     const dayRetColor   = dayRet >= 0 ? '#16a34a' : '#dc2626';
     const updLabel      = coinAccount.updated_at
@@ -756,7 +758,7 @@ async function renderTraderSummary(trades, account) {
           <div style="font-size:16px;font-weight:700;color:#ffffff">${krw(coinAccount.krw)}<span style="font-size:11px;color:var(--muted)">원</span></div>
         </div>
         <div style="background:var(--surface2,#1e2d45);border-radius:10px;padding:12px;text-align:center">
-          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">당일 손익</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">당일 실현손익</div>
           <div style="font-size:16px;font-weight:700;color:${dayPnlColor}">${sg(dayPnl)}${krw(dayPnl)}<span style="font-size:11px">원</span></div>
         </div>
         <div style="background:var(--surface2,#1e2d45);border-radius:10px;padding:12px;text-align:center">
