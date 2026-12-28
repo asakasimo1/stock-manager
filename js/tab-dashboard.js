@@ -703,7 +703,7 @@ async function renderTraderSummary(trades, account) {
           <div style="font-size:16px;font-weight:700;color:#ffffff">${typeof account.orderable_cash === 'number' ? krw(account.orderable_cash) : '-'}<span style="font-size:11px;color:var(--muted)">원</span></div>
         </div>
         <div style="background:var(--surface2,#1e2d45);border-radius:10px;padding:12px;text-align:center">
-          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">당일 손익</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px">당일 실현손익</div>
           <div style="font-size:16px;font-weight:700;color:${dayPnlColor}">${sg(dayPnl)}${krw(dayPnl)}<span style="font-size:11px">원</span></div>
         </div>
         <div style="background:var(--surface2,#1e2d45);border-radius:10px;padding:12px;text-align:center">

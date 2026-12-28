@@ -159,6 +159,21 @@ def calc_day_pnl(holdings: list, executions: list) -> float:
     return analyze_day(holdings, executions)[0]
 
 
+def _realized_summary(rows: list, today_str: str) -> dict:
+    """실현손익 행 → 화면용 일자별 합계·상세. 상세 행 형식:
+    [종목코드, 종목명, 수량, 매수가, 매도가, 매수시각, 매도시각, 손익, 수수료+세금]"""
+    hist, detail = {today_str: 0}, {today_str: []}
+    for r in rows:
+        hist[r["date"]] = hist.get(r["date"], 0) + r["pnl"]
+        detail.setdefault(r["date"], []).append(
+            [r["ticker"], r["name"], r["qty"], r["buy_price"], r["sell_price"], "", "", r["pnl"], r["fee_tax"]])
+    return {
+        "pnl_basis": "realized",
+        "day_pnl_history": {k: hist[k] for k in sorted(hist)},
+        "day_detail_history": {k: detail[k] for k in sorted(detail)[-30:]},
+    }
+
+
 def _reconcile_trades(executions=None):
     """오늘자 KIS 실제 체결 전체(자동매매 + MTS 등 수동 주문)를 조회해서
     아직 거래내역(trader_trades.json)에 없는 체결만 order_no 기준 중복 없이 추가.
@@ -226,14 +241,16 @@ def main():
             executions = kis_api.get_daily_executions()
         except Exception as e:
             logger.warning("일별체결조회 실패 — 당일손익은 보유종목 전일대비만으로 계산: %s", e)
-        day_rows = None
-        if executions is not None:
-            _pnl, day_rows = analyze_day(bal["holdings"], executions)
-            daily_pnl = round(_pnl, 0)
-        else:
-            daily_pnl = round(sum(h.get("bfdy_close_diff", 0) * h["qty"] for h in bal["holdings"]), 0)
+        # 손익은 매도까지 끝난 거래의 실현손익만(수수료·세금 차감, KIS 계산값) — 보유분의
+        # 평가 변동은 넣지 않는다(평가손익 항목이 따로 있음).
+        now = datetime.now(KST)
+        try:
+            realized = kis_api.get_realized_profit((now - timedelta(days=90)).strftime("%Y%m%d"),
+                                                   now.strftime("%Y%m%d"))
+        except Exception as e:
+            logger.warning("실현손익 조회 실패 — 직전 값 유지: %s", e)
+            realized = None
         bfdy_total_eval = bal.get("bfdy_total_eval", 0)
-        day_ret = round(daily_pnl / bfdy_total_eval * 100, 2) if bfdy_total_eval else 0
 
         try:
             pending_orders = kis_api.get_pending_orders()
@@ -253,8 +270,6 @@ def main():
             "cash":       bal["cash"],            # 예수금총액(결제 전 매수대금 미차감)
             "orderable_cash": orderable_cash,     # 실제 매수 가능 금액(화면 표시용)
             "total_eval": bal["total_eval"],
-            "day_pnl":    daily_pnl,
-            "day_ret":    day_ret,
             "holdings": [
                 {
                     "ticker":     h["ticker"],
@@ -271,18 +286,20 @@ def main():
             ],
             "pending_orders": pending_orders,
         }
-        # 날짜별 실제 체결 기준 당일손익 이력(최근 90일) + 체결쌍 상세(최근 5일) — 프런트 일별 카드용
-        try:
-            prev_acc = gist_writer._read_gist_file("account_balance.json") or {}
-            hist = dict(prev_acc.get("day_pnl_history") or {})
-            detail = dict(prev_acc.get("day_detail_history") or {})
-        except Exception:
-            hist, detail = {}, {}
-        hist[today_str] = daily_pnl
-        if day_rows is not None:
-            detail[today_str] = day_rows
-        account_data["day_pnl_history"] = {k: hist[k] for k in sorted(hist)[-90:]}
-        account_data["day_detail_history"] = {k: detail[k] for k in sorted(detail)[-5:]}
+        if realized is not None:
+            account_data.update(_realized_summary(realized, today_str))
+        else:
+            try:
+                prev = gist_writer._read_gist_file("account_balance.json") or {}
+            except Exception:
+                prev = {}
+            same = prev.get("pnl_basis") == "realized"
+            account_data["pnl_basis"] = "realized" if same else None
+            account_data["day_pnl_history"] = prev.get("day_pnl_history", {}) if same else {}
+            account_data["day_detail_history"] = prev.get("day_detail_history", {}) if same else {}
+        daily_pnl = account_data["day_pnl_history"].get(today_str, 0)
+        day_ret = round(daily_pnl / bfdy_total_eval * 100, 2) if bfdy_total_eval else 0
+        account_data["day_pnl"], account_data["day_ret"] = daily_pnl, day_ret
         ok = gist_writer._write_gist({"account_balance.json": account_data})
         logger.info("잔고 Gist 업데이트 %s — 보유 %d종목  당일손익 %s원 (%+.2f%%)  미체결 %d건",
                     "완료" if ok else "실패", len(bal["holdings"]), f"{daily_pnl:+,.0f}", day_ret, len(pending_orders))

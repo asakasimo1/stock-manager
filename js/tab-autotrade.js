@@ -305,7 +305,7 @@ function atRenderAccount() {
           <div style="font-size:11px;font-weight:700;color:var(--text);white-space:nowrap">${typeof a.orderable_cash === 'number' ? a.orderable_cash.toLocaleString() + '원' : '-'}</div>
         </div>
         <div style="flex:1;padding:6px 4px;text-align:center;border-right:1px solid var(--border);min-width:0">
-          <div style="font-size:9px;color:var(--muted);margin-bottom:2px;white-space:nowrap">당일손익</div>
+          <div style="font-size:9px;color:var(--muted);margin-bottom:2px;white-space:nowrap">당일 실현손익</div>
           <div style="font-size:11px;font-weight:700;color:${pnlColor};white-space:nowrap">${a.day_pnl>=0?'+':''}${a.day_pnl.toLocaleString()}원</div>
           <div style="font-size:9px;color:${pnlColor};font-weight:600">${a.day_ret>=0?'+':''}${(a.day_ret||0).toFixed(2)}%</div>
         </div>
@@ -1674,6 +1674,15 @@ function atCalcDayProfit(dateStr) {
   // 행: [종목코드, 종목명, 수량, 매수가, 매도가, 매수시각, 매도시각, 손익]
   const _pairs = (typeof _atAccount !== 'undefined' && _atAccount && _atAccount.day_detail_history)
     ? _atAccount.day_detail_history[dateStr] : null;
+  // 2026-12-28: 손익은 KIS 실현손익(매도 완료분, 세후)만 — 해당 날짜에 매도가 없으면 빈 카드
+  const _realized = typeof _atAccount !== 'undefined' && _atAccount?.pnl_basis === 'realized';
+  if (_realized) {
+    const items = (_pairs || []).map(r => ({
+      name: r[1] || r[0], ticker: r[0], qty: r[2], buyPrice: r[3], sellPrice: r[4],
+      profit: r[7], feeTax: r[8], time: '', buyTime: null, source: 'exec',
+    }));
+    return { date: dateStr, sells: items, netProfit: items.reduce((s, o) => s + (o.profit ?? 0), 0), source: 'exec' };
+  }
   if (Array.isArray(_pairs)) {
     const items = _pairs.map(r => ({
       name: r[1] || r[0], ticker: r[0], qty: r[2], buyPrice: r[3], sellPrice: r[4],
@@ -1744,18 +1753,8 @@ function atRenderDailyCard(data, idx) {
   const card = document.getElementById(`at-day-card-${idx}`);
   if (!card) return;
 
-  // KIS 실제 체결 기준 당일손익(job_balance가 날짜별로 기록, 2026-12-26~). 그리드 장부는
-  // 체결 오판으로 틀릴 수 있어 이 값이 있으면 함께 보여준다.
-  const _real = (typeof _atAccount !== 'undefined' && _atAccount && _atAccount.day_pnl_history && data)
-    ? _atAccount.day_pnl_history[data.date] : undefined;
-  const _realHtml = (typeof _real === 'number')
-    ? `<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);display:flex;justify-content:space-between;align-items:center;font-size:11px">
-         <span style="color:var(--muted)">당일손익 (KIS 체결 기준, 보유 평가 포함)</span>
-         <b style="color:${_real > 0 ? '#22c55e' : _real < 0 ? '#ef4444' : 'var(--muted)'}">${_real >= 0 ? '+' : ''}${Math.round(_real).toLocaleString()}원</b>
-       </div>` : '';
-
   if (!data || !data.sells.length) {
-    card.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:4px 0">체결 없음</div>' + _realHtml;
+    card.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:4px 0">매도 완료된 거래 없음</div>';
     return;
   }
   const net    = data.netProfit;
@@ -1766,7 +1765,7 @@ function atRenderDailyCard(data, idx) {
   card.innerHTML = `
     <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px">
       <div style="text-align:center">
-        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">${data.source === 'exec' ? '실현손익' : (_real !== undefined ? '순수익 (장부)' : '순수익')}</div>
+        <div style="font-size:9px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">${data.source === 'exec' ? '실현손익 (수수료·세금 차감)' : '순수익'}</div>
         <div style="font-size:17px;font-weight:800;color:${netCls}">${netStr}</div>
       </div>
       <div style="text-align:center">
@@ -1774,7 +1773,6 @@ function atRenderDailyCard(data, idx) {
         <div style="font-size:17px;font-weight:800;color:var(--text)">${cnt}건</div>
       </div>
     </div>
-    ${_realHtml}
     <div id="at-day-detail-${idx}" style="display:none;margin-top:10px">
       <div style="overflow-x:auto;border-radius:8px;border:1px solid var(--border)">
         <table style="width:100%;border-collapse:collapse;font-size:11px">
@@ -1792,7 +1790,7 @@ function atRenderDailyCard(data, idx) {
               const hasProfit = p !== null && p !== undefined;
               const pRounded  = hasProfit ? Math.round(p) : null;
               const pCls      = !hasProfit ? 'var(--muted)' : pRounded > 0 ? '#22c55e' : pRounded < 0 ? '#ef4444' : 'var(--muted)';
-              const pStr      = hasProfit ? `${pRounded >= 0 ? '+' : ''}${pRounded.toLocaleString()}원` : '<span style="font-size:10px">매수가 미기록</span>';
+              const pStr      = hasProfit ? `${pRounded >= 0 ? '+' : ''}${pRounded.toLocaleString()}원${o.feeTax ? `<div style="font-size:9px;font-weight:400;color:var(--muted)">수수료·세금 ${o.feeTax.toLocaleString()}원</div>` : ''}` : '<span style="font-size:10px">매수가 미기록</span>';
               const isGrid    = o.source === 'grid';
               const isLoss    = hasProfit && pRounded < 0 && o.source !== 'exec';
               const sellLabel = isLoss ? '손절' : '매도';

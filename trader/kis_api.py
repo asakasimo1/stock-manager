@@ -750,6 +750,50 @@ def get_pending_orders() -> list[dict]:
     return orders
 
 
+def get_realized_profit(start_date: str, end_date: str) -> list[dict]:
+    """기간별 매매손익(TTTC8715R) — 종목·일자별 실현손익. 날짜는 YYYYMMDD.
+
+    pnl(rlzt_pfls)은 KIS가 계산한 수수료·세금 차감 후 금액. 매도가 있는 행만 반환.
+    """
+    cano, acnt = _account_parts()
+    rows, fk, nk, cont = [], "", "", ""
+    for _ in range(20):
+        resp = _api_get(
+            f"{BASE_URL}/uapi/domestic-stock/v1/trading/inquire-period-trade-profit",
+            headers=_headers("TTTC8715R", {"tr_cont": cont}),
+            params={
+                "CANO": cano, "ACNT_PRDT_CD": acnt, "SORT_DVSN": "00", "PDNO": "",
+                "INQR_STRT_DT": start_date, "INQR_END_DT": end_date, "CBLC_DVSN": "00",
+                "CTX_AREA_FK100": fk, "CTX_AREA_NK100": nk,
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("rt_cd") != "0":
+            raise RuntimeError(f"매매손익 조회 실패: {data.get('msg1')}")
+        for x in data.get("output1", []):
+            qty = int(x.get("sll_qty") or 0)
+            if qty <= 0:
+                continue   # 매수만 있는 행은 완료된 매매가 아님
+            d = x["trad_dt"]
+            rows.append({
+                "date":       f"{d[:4]}-{d[4:6]}-{d[6:]}",
+                "ticker":     x.get("pdno"),
+                "name":       x.get("prdt_name"),
+                "qty":        qty,
+                "buy_price":  int(float(x.get("pchs_unpr") or 0)),
+                "sell_price": int(float(x.get("sll_pric") or 0)),
+                "fee_tax":    int(float(x.get("fee") or 0) + float(x.get("tl_tax") or 0)),
+                "pnl":        int(float(x.get("rlzt_pfls") or 0)),
+            })
+        if resp.headers.get("tr_cont") not in ("F", "M"):
+            return rows
+        fk, nk, cont = data.get("ctx_area_fk100", ""), data.get("ctx_area_nk100", ""), "N"
+        time.sleep(0.3)
+    raise RuntimeError("매매손익 조회 페이지 초과")
+
+
 def get_daily_executions(target_date: str = None) -> list[dict]:
     """지정일(기본: 오늘)의 실제 체결 내역 전체 조회 (KRX+NXT 통합).
     자동매매 잡뿐 아니라 MTS 앱 등에서 수동으로 낸 주문의 체결도 전부 포함된다
