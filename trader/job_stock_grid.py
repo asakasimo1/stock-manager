@@ -25,8 +25,10 @@ KRX 정규장 동시호가(08:30~09:00 KST) 동안은 현재가가 예상체결�
 
 설정 파일 (Gist): stock_grid_jobs.json
 """
+import json
 import logging
 import time
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 import kis_api
@@ -36,6 +38,10 @@ import notify
 KST = timezone(timedelta(hours=9))
 DEFAULT_MAX_ACTIVE_ORDERS = 6  # job.max_active_orders 미설정 시 기본값
 MIN_QTY = 1
+FUNDS_FAIL_LIMIT = 3   # 잔액 부족이 이만큼 반복되면 새 매수 중단
+FUNDS_ERRORS = ("주문가능금액", "잔고부족", "insufficient")
+# Gist 저장에 실패한 잡 상태를 보관 — 저장되기 전까지는 새 주문을 내지 않는다
+UNSAVED_FILE = Path(__file__).with_name("stock_grid_unsaved.json")
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +56,53 @@ def build_levels(lower: float, upper: float, grid_pct: float) -> list:
         levels.append(kis_api.round_price(price))
         price *= (1 + grid_pct / 100)
     return sorted(set(levels))
+
+
+class BuyPaused(Exception):
+    pass
+
+
+def _is_funds_error(e: Exception) -> bool:
+    return any(k in str(e) for k in FUNDS_ERRORS)
+
+
+def _place_buy(job: dict, qty: int, price: int = 0, order_type: str = "limit") -> dict:
+    """그리드 매수 주문. 잔액 부족이 연속 FUNDS_FAIL_LIMIT번이면 job.buy_paused를 켠다."""
+    if job.get("buy_paused"):
+        raise BuyPaused("잔액 부족으로 매수 중지 상태")
+    try:
+        r = kis_api.place_order(job["ticker"], "BUY", qty, price, order_type)
+    except Exception as e:
+        if _is_funds_error(e):
+            job["funds_fail_count"] = job.get("funds_fail_count", 0) + 1
+            logger.warning("  잔액 부족 %d/%d — %s %d주 %s원", job["funds_fail_count"],
+                           FUNDS_FAIL_LIMIT, job["ticker"], qty, f"{price:,}")
+            if job["funds_fail_count"] >= FUNDS_FAIL_LIMIT:
+                job["buy_paused"] = True
+        raise
+    job.pop("funds_fail_count", None)
+    return r
+
+
+def _apply_buy_pause(job: dict) -> bool:
+    """매수 중지된 잡의 후처리. 보유 주식의 매도 주문은 건드리지 않고, 보유·대기 주문이
+    하나도 없으면 그리드를 중지한다. 잡이 바뀌면 True."""
+    if not job.get("buy_paused") or job.get("status") != "active":
+        return False
+    changed = False
+    name = job.get("name", job.get("ticker", "?"))
+    busy = any(g.get("order_no") or g.get("qty", 0) > 0 and g.get("state") != "buy_waiting"
+               for g in job.get("grids", []))
+    if not job.get("paused_notified"):
+        job["paused_notified"] = True
+        changed = True
+        notify.send(f"⛔ <b>주식 그리드 매수 중지</b>  {name}\n  잔액 부족 {FUNDS_FAIL_LIMIT}회 — "
+                    + ("남은 매도 주문만 유지합니다" if busy else "그리드를 중지합니다"))
+    if not busy:
+        job["status"] = "stopped"
+        changed = True
+        logger.warning("잔액 부족으로 그리드 중지: %s", name)
+    return changed
 
 
 def _buy_qty(krw: float, price: int) -> int:
@@ -344,10 +397,11 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
     # 하는 장에서 지정가 매수가 영원히 체결 안 될 수 있어(2026-08-28
     # 사용자 리포트), 이월물량이 없을 때만(중복매수 방지) 현재가 부근에서
     # 즉시 1건 매수해 최소 1건은 보유하고 시작한다.
-    will_init_buy = not carried
+    paused = bool(job.get("buy_paused"))
+    will_init_buy = not carried and not paused
     buy_candidates = [l for l in levels if l < cur_price]
     remaining_active = max(0, max_active - len(carried) - (1 if will_init_buy else 0))
-    active_buy_set = set(buy_candidates[-remaining_active:]) if remaining_active else set()
+    active_buy_set = set(buy_candidates[-remaining_active:]) if remaining_active and not paused else set()
 
     logger.info("그리드 초기화 %s: 격자 %d개 현재가 %s원 (이월물량 %d건, 활성상한 %d)",
                 ticker, len(levels), f"{cur_price:,}", len(carried), max_active)
@@ -389,7 +443,7 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
         qty0 = _buy_qty(krw_per_grid, cur_price)
         try:
             time.sleep(0.25)
-            r0 = kis_api.place_order(ticker, "BUY", qty0, order_type="market")
+            r0 = _place_buy(job, qty0, order_type="market")
             _invalidate_pending()
             above = [l for l in levels if l > cur_price]
             sell_price0 = above[0] if above else kis_api.round_price(cur_price * (1 + grid_pct / 100))
@@ -413,7 +467,7 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
             qty = _buy_qty(krw_per_grid, level)
             try:
                 time.sleep(0.25)
-                r = kis_api.place_order(ticker, "BUY", qty, level, "limit")
+                r = _place_buy(job, qty, level)
                 grid.update(state="buy_waiting", order_no=r["order_no"],
                             org_no=r.get("org_no", ""), qty=qty, last_buy_price=level,
                             order_date=str(datetime.now(KST).date()))
@@ -421,7 +475,7 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
                 _invalidate_pending()
             except Exception as e:
                 err = str(e)
-                if any(k in err for k in ["주문가능금액", "잔고부족", "insufficient"]):
+                if any(k in err for k in FUNDS_ERRORS):
                     funds_exhausted = True
                 else:
                     logger.error("  격자매수실패 %s원: %s", f"{level:,}", e)
@@ -450,8 +504,8 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
     return True
 
 
-def _fill_idle(grids, ticker, cur_price, krw_per_grid, bwc_fn, max_active):
-    if bwc_fn() >= max_active:
+def _fill_idle(grids, job, cur_price, krw_per_grid, bwc_fn, max_active):
+    if job.get("buy_paused") or bwc_fn() >= max_active:
         return
     candidates = sorted(
         [g for g in grids if g.get("state") == "idle" and int(g["level"]) < cur_price],
@@ -465,7 +519,7 @@ def _fill_idle(grids, ticker, cur_price, krw_per_grid, bwc_fn, max_active):
         qty = _buy_qty(krw_per_grid, level)
         try:
             time.sleep(0.25)
-            r = kis_api.place_order(ticker, "BUY", qty, level, "limit")
+            r = _place_buy(job, qty, level)
             grid.update(state="buy_waiting", order_no=r["order_no"],
                         org_no=r.get("org_no",""), qty=qty, last_buy_price=level,
                         order_date=str(datetime.now(KST).date()))
@@ -473,7 +527,7 @@ def _fill_idle(grids, ticker, cur_price, krw_per_grid, bwc_fn, max_active):
             logger.info("  idle보충 %s원 %d주 %s", f"{level:,}", qty, r["order_no"])
             break
         except Exception as e:
-            if any(k in str(e) for k in ["주문가능금액", "잔고부족"]):
+            if _is_funds_error(e):
                 break
             logger.error("  idle보충실패 %s원: %s", f"{level:,}", e)
 
@@ -485,6 +539,7 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
     max_active   = int(job.get("max_active_orders", DEFAULT_MAX_ACTIVE_ORDERS))
     grids        = job.get("grids", [])
     changed      = False
+    pause_before = (job.get("funds_fail_count"), job.get("buy_paused"))
 
     _now_kst    = datetime.now(KST)
     today_str   = _now_kst.strftime("%Y-%m-%d")
@@ -531,7 +586,7 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                         qty2 = _buy_qty(krw_per_grid, level)
                         try:
                             time.sleep(0.25)
-                            r = kis_api.place_order(ticker, "BUY", qty2, level, "limit")
+                            r = _place_buy(job, qty2, level)
                             grid.update(state="buy_waiting", order_no=r["order_no"],
                                         org_no=r.get("org_no",""), qty=qty2,
                                         last_buy_price=level, order_date=today_str)
@@ -539,7 +594,7 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                             _invalidate_pending()
                             logger.info("↻미체결 소멸→재등록(매수) %s원 %d주", f"{level:,}", qty2)
                         except Exception as e:
-                            grid.update(state="idle", order_no="", org_no="")
+                            grid.update(state="idle", order_no="", org_no="", qty=0)
                             logger.error("만료재등록실패(매수) %s원: %s", f"{level:,}", e)
                 elif verdict == "filled":
                     # 체결내역에서 확인된 매수 체결 → 매도 등록 (장 중에만 처리)
@@ -565,7 +620,7 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                             _invalidate_pending()
                             logger.info("★매수체결 %s원 -> 매도등록 %s원 %d주",
                                         f"{avg:,}", f"{sell_price:,}", qty)
-                            _fill_idle(grids, ticker, avg, krw_per_grid, bwc, max_active)
+                            _fill_idle(grids, job, avg, krw_per_grid, bwc, max_active)
                         except Exception as e:
                             grid.update(state="idle")
                             logger.error("매도등록실패 %s원: %s", f"{level:,}", e)
@@ -615,7 +670,9 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                                      "profit": round(pnl, 2)})
                         if len(hist) > 500:
                             job["trade_history"] = hist[-500:]
-                        grid.update(order_no="", org_no="")
+                        # 팔린 수량은 바로 비운다 — 재매수가 실패하면 idle+수량이 '고아물량'으로
+                        # 오인돼 다른 보유 주식을 팔 수 있었음
+                        grid.update(state="idle", order_no="", org_no="", qty=0)
                         changed = True
                         _invalidate_pending()
                         logger.info("★매도체결 %s원 수익 %+.0f원 (누적 %+.0f원 %d회)",
@@ -627,7 +684,7 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
                         qty2 = _buy_qty(krw_per_grid, level)
                         try:
                             time.sleep(0.25)
-                            r = kis_api.place_order(ticker, "BUY", qty2, level, "limit")
+                            r = _place_buy(job, qty2, level)
                             grid.update(state="buy_waiting", order_no=r["order_no"],
                                         org_no=r.get("org_no",""), qty=qty2,
                                         last_buy_price=level, order_date=today_str)
@@ -715,9 +772,14 @@ def process_grid(job: dict, cur_price: int = None) -> bool:
     # 주문거부 등 일시적 실패 이후 자동 복구되게 함).
     if market_open and cur_price:
         before = {id(g): g.get("state") for g in grids}
-        _fill_idle(grids, ticker, cur_price, krw_per_grid, bwc, max_active)
+        _fill_idle(grids, job, cur_price, krw_per_grid, bwc, max_active)
         if any(g.get("state") != before[id(g)] for g in grids):
             changed = True
+
+    if (job.get("funds_fail_count"), job.get("buy_paused")) != pause_before:
+        changed = True
+    if _apply_buy_pause(job):
+        changed = True
 
     return changed
 
@@ -924,70 +986,112 @@ def stop_grid(job: dict) -> int:
     return cancelled
 
 
+def _save_jobs(jobs: list) -> bool:
+    if gist_writer._write_gist({"stock_grid_jobs.json": jobs}):
+        UNSAVED_FILE.unlink(missing_ok=True)
+        return True
+    first = not UNSAVED_FILE.exists()
+    UNSAVED_FILE.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+    if first:
+        notify.send("⚠️ <b>주식 그리드 상태 저장 실패</b>\n  저장될 때까지 새 주문을 보류합니다")
+    return False
+
+
+def _merge_unsaved(unsaved: list, remote: list) -> list:
+    """저장 못 한 상태(주문번호 포함)를 최신 Gist에 합친다. 그 사이 사용자가 중단·삭제한
+    잡은 stopping으로 두어 걸려 있는 주문을 취소시킨다."""
+    key = lambda j: (j.get("ticker"), j.get("created_at"))
+    mine = {key(j): j for j in unsaved}
+    live = lambda j: any(g.get("order_no") for g in j.get("grids", []))
+    merged = []
+    for r in remote:
+        u = mine.pop(key(r), None)
+        if u is None:
+            merged.append(r)
+            continue
+        status = u.get("status")
+        if r.get("status") in ("stopping", "reinit"):
+            status = r["status"]
+        elif r.get("status") == "stopped" and live(u):
+            status = "stopping"
+        merged.append({**u, "status": status})
+    merged += [{**u, "status": "stopping"} for u in mine.values() if live(u)]
+    return merged
+
+
 def main():
     logger.info("주식 그리드 잡 체크 시작")
     jobs = gist_writer._read_gist_file("stock_grid_jobs.json")
     if jobs is None:
         logger.error("주식 그리드 잡 읽기 실패")
         return
+    if UNSAVED_FILE.exists():
+        jobs = _merge_unsaved(json.loads(UNSAVED_FILE.read_text(encoding="utf-8")), jobs)
+        if not _save_jobs(jobs):
+            logger.error("이전 그리드 상태 저장이 아직 실패 — 이번 사이클 주문 보류")
+            return
     if not jobs:
         logger.info("등록된 주식 그리드 잡 없음")
         return
 
     changed = False
-    for job in jobs:
-        status = job.get("status", "active")
-        name   = job.get("name", job.get("ticker", "?"))
+    try:
+        for job in jobs:
+            status = job.get("status", "active")
+            name   = job.get("name", job.get("ticker", "?"))
 
-        if status == "stopping":
-            logger.info("중단처리: %s", name)
-            stop_grid(job)
-            changed = True
-
-        elif status == "reinit":
-            if kis_api._is_krx_call_auction():
-                logger.info("동시호가(08:30~09:00) — 재초기화 보류: %s", name)
-            else:
-                logger.info("재초기화: %s", name)
-                carried = _extract_held_inventory(job)
+            if status == "stopping":
+                logger.info("중단처리: %s", name)
                 stop_grid(job)
-                job["status"] = "init"
-                initialize_grid(job, carried=carried)
                 changed = True
 
-        elif status == "init" or (status == "active" and not job.get("grids")):
-            if kis_api._is_krx_call_auction():
-                logger.info("동시호가(08:30~09:00) — 초기화 보류: %s", name)
-            else:
-                logger.info("초기화: %s", name)
-                initialize_grid(job)
-                changed = True
-
-        elif status == "active":
-            if kis_api._is_krx_call_auction():
-                logger.info("동시호가(08:30~09:00) — 매매판단 보류: %s", name)
-            else:
-                cur_price = None
-                try:
-                    info = kis_api.get_price(job["ticker"])
-                    cur_price = int(info["stck_prpr"])
-                    if _check_out_of_range(job, cur_price):
-                        changed = True
-                except Exception as e:
-                    logger.warning("현재가조회실패 %s: %s", name, e)
-
-                if job.get("status") == "reinit":
+            elif status == "reinit":
+                if kis_api._is_krx_call_auction():
+                    logger.info("동시호가(08:30~09:00) — 재초기화 보류: %s", name)
+                else:
+                    logger.info("재초기화: %s", name)
                     carried = _extract_held_inventory(job)
                     stop_grid(job)
                     job["status"] = "init"
                     initialize_grid(job, carried=carried)
                     changed = True
-                else:
-                    if process_grid(job, cur_price):
-                        changed = True
 
-    if changed:
-        gist_writer._write_gist({"stock_grid_jobs.json": jobs})
+            elif status == "init" or (status == "active" and not job.get("grids")):
+                if kis_api._is_krx_call_auction():
+                    logger.info("동시호가(08:30~09:00) — 초기화 보류: %s", name)
+                else:
+                    logger.info("초기화: %s", name)
+                    initialize_grid(job)
+                    changed = True
+
+            elif status == "active":
+                if kis_api._is_krx_call_auction():
+                    logger.info("동시호가(08:30~09:00) — 매매판단 보류: %s", name)
+                else:
+                    cur_price = None
+                    try:
+                        info = kis_api.get_price(job["ticker"])
+                        cur_price = int(info["stck_prpr"])
+                        if _check_out_of_range(job, cur_price):
+                            changed = True
+                    except Exception as e:
+                        logger.warning("현재가조회실패 %s: %s", name, e)
+
+                    if job.get("status") == "reinit":
+                        carried = _extract_held_inventory(job)
+                        stop_grid(job)
+                        job["status"] = "init"
+                        initialize_grid(job, carried=carried)
+                        changed = True
+                    else:
+                        if process_grid(job, cur_price):
+                            changed = True
+    except Exception:
+        changed = True   # 처리 중 오류가 나도 이미 낸 주문은 기록해야 한다
+        raise
+    finally:
+        if changed:
+            _save_jobs(jobs)
     logger.info("주식 그리드 잡 체크 완료")
 
 

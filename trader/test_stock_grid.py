@@ -259,5 +259,74 @@ class TestDayDetail(unittest.TestCase):
         self.assertAlmostEqual(total, rows[0][7], delta=1)
 
 
+class TestFundsLimit(GridTestBase):
+    def setUp(self):
+        super().setUp()
+        self.attempts = 0
+
+        def reject(*a, **k):
+            self.attempts += 1
+            raise RuntimeError("주문 실패 [BUY]: 주문가능금액을 초과 했습니다")
+        jsg.kis_api.place_order.side_effect = reject
+
+    def test_stops_after_three_failures(self):
+        job = make_job([g(54000), g(54500)])
+        for _ in range(6):
+            jsg.process_grid(job, 55000)
+        self.assertEqual(self.attempts, 3)
+        self.assertTrue(job["buy_paused"])
+        self.assertEqual(job["status"], "stopped")
+
+    def test_keeps_sell_order_when_holding(self):
+        self.pending = [{"order_no": "S1"}]
+        job = make_job([g(54000), g(55500, "sell_waiting", "S1", 1, 55500, 56100)])
+        for _ in range(5):
+            jsg.process_grid(job, 55000)
+        self.assertEqual(self.attempts, 3)
+        self.assertEqual(job["status"], "active")
+        self.assertEqual(job["grids"][-1]["order_no"], "S1")
+
+
+    def test_sold_quantity_is_cleared_when_rebuy_fails(self):
+        self.executions = [ex_row("S1", "SELL", 55500)]
+        self.balance = {"cash": 0, "total_eval": 0,
+                        "holdings": [{"ticker": "034020", "qty": 5, "sellable_qty": 5}]}
+        job = make_job([g(54900, "sell_waiting", "S1", 1, 54900, 55500)])
+        for _ in range(4):
+            jsg.process_grid(job, 55000)
+        self.assertEqual(len(job["trade_history"]), 1)
+        self.assertEqual(job["grids"][0]["qty"], 0)
+        self.assertEqual(job["status"], "stopped")
+
+
+class TestSaveFailure(unittest.TestCase):
+    def test_no_trading_until_saved(self):
+        import tempfile, pathlib
+        tmp = pathlib.Path(tempfile.mkdtemp()) / "unsaved.json"
+        remote = [{"ticker": "069500", "created_at": "c", "status": "active", "grids": []}]
+        placed = []
+
+        def init(job, carried=None):
+            placed.append(1)
+            job["grids"] = [g(79900, "buy_waiting", "B1", 1)]
+        with patch.object(jsg, "UNSAVED_FILE", tmp), patch.object(jsg.notify, "send", lambda *a: None), \
+             patch.object(jsg.kis_api, "_is_krx_call_auction", lambda: False), \
+             patch.object(jsg, "initialize_grid", init), \
+             patch.object(jsg.gist_writer, "_read_gist_file", lambda f: [dict(j) for j in remote]), \
+             patch.object(jsg.gist_writer, "_write_gist", return_value=False) as write:
+            jsg.main()
+            jsg.main()
+            self.assertEqual(len(placed), 1)
+            self.assertTrue(tmp.exists())
+            write.return_value = True
+            with patch.object(jsg, "process_grid", return_value=False), \
+                 patch.object(jsg.kis_api, "get_price", return_value={"stck_prpr": "80000"}), \
+                 patch.object(jsg, "_check_out_of_range", return_value=False):
+                jsg.main()
+            self.assertFalse(tmp.exists())
+            saved = write.call_args[0][0]["stock_grid_jobs.json"]
+            self.assertEqual(saved[0]["grids"][0]["order_no"], "B1")
+
+
 if __name__ == "__main__":
     unittest.main()

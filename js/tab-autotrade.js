@@ -1501,7 +1501,7 @@ function agRenderJobs() {
         <div>
           <span style="font-weight:700;font-size:13px">${job.name || job.ticker}</span>
           <span style="font-size:11px;color:var(--muted);margin-left:6px">${job.ticker}</span>
-          <span style="font-size:11px;color:${statusColor[job.status]};margin-left:6px;font-weight:600">${statusLabel[job.status]||job.status}</span>
+          <span style="font-size:11px;color:${statusColor[job.status]};margin-left:6px;font-weight:600">${statusLabel[job.status]||job.status}${job.buy_paused ? ' · 잔액부족 매수중지' : ''}</span>
           ${job.status !== 'stopped' ? `<span id="ag-grid-curprice-${job.ticker}" style="color:#8b5cf6;font-size:11px;font-weight:700;margin-left:8px">${_ctPriceCache[job.ticker]?.priceText ? `현재가 ${_ctPriceCache[job.ticker].priceText}` : '현재가 조회중...'}</span>` : ''}
         </div>
         <div style="display:flex;gap:6px">
