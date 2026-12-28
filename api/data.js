@@ -7,6 +7,8 @@
  */
 
 import { readBin, writeBin } from './_jsonbin.js';
+import { getSharedKisToken } from './_kis-token.js';
+import { sellHolding } from './_stock-sell.js';
 
 // ── Gist 전체 읽기 캐시 (warm 인스턴스 간 재사용, 30초 TTL) ──
 let _gistCache   = null;
@@ -97,7 +99,45 @@ async function updateGist(gistId, ghToken, ghHeaders, data) {
   } catch (_) {}
 }
 
+// 즉시 매도 — 실주문이라 CORS를 열지 않고, 같은 사이트의 JSON POST만 받는다
+async function handleSell(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method !== 'POST') return res.status(405).json({ error: 'POST만 가능' });
+  const origin = req.headers.origin || '';
+  if (!origin || new URL(origin).host !== req.headers.host || !String(req.headers['content-type']).includes('application/json')) {
+    return res.status(403).json({ error: '허용되지 않은 요청' });
+  }
+  const { KIS_APP_KEY: appKey, KIS_APP_SECRET: appSecret, KIS_CANO: cano, KIS_ACNT_PRDT_CD: acnt, GIST_ID, GH_TOKEN } = process.env;
+  if (!appKey || !appSecret || !cano || !acnt) return res.status(500).json({ error: 'KIS 환경변수 미설정' });
+
+  const url = `https://api.github.com/gists/${GIST_ID}`;
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'stock-analyzer', Authorization: `Bearer ${GH_TOKEN}` };
+  const gist = {
+    read: async () => {
+      const r = await fetch(url, { headers });
+      if (!r.ok) throw new Error(`Gist ${r.status}`);
+      return (await r.json()).files || {};
+    },
+    write: async changed => {
+      const files = Object.fromEntries(Object.entries(changed).map(([k, v]) => [k, { content: JSON.stringify(v, null, 2) }]));
+      const r = await fetch(url, { method: 'PATCH', headers, body: JSON.stringify({ files }) });
+      if (!r.ok) throw new Error(`Gist ${r.status}`);
+    },
+  };
+  try {
+    const { token, base } = await getSharedKisToken(appKey, appSecret);
+    const { ticker, qty, dry_run } = req.body || {};
+    const { status, ...out } = await sellHolding({
+      kis: { base, token, appKey, appSecret }, cano, acnt, ticker, qty, dryRun: dry_run === true, gist,
+    });
+    return res.status(status).json(out);
+  } catch (e) {
+    return res.status(502).json({ error: e.message });
+  }
+}
+
 export default async function handler(req, res) {
+  if (req.query.mode === 'sell') return handleSell(req, res);
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');

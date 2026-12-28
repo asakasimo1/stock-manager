@@ -192,6 +192,42 @@ async function atRefreshBalance() {
   }
 }
 
+// ── 보유 종목 즉시 매도 ─────────────────────────────────
+async function atSellHolding(ticker, btn) {
+  const post = async body => {
+    const r = await fetch('/api/data?mode=sell', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  };
+  btn.disabled = true;
+  btn.textContent = '확인중';
+  try {
+    const p = await post({ ticker, dry_run: true });
+    const how = p.session === 'KRX' ? '시장가' : `현재가 ${p.price.toLocaleString()}원 지정가 (NXT)`;
+    const pending = p.pending.length
+      ? `\n\n걸려 있는 매도 주문 ${p.pending.map(o => `${o.price.toLocaleString()}원 ${o.qty}주`).join(', ')}은 취소됩니다.`
+      : '';
+    if (!confirm(`${p.name} ${p.qty}주를 전량 매도할까요?\n주문 방식: ${how}${pending}\n이 종목의 자동매도·그리드 설정은 중지됩니다.`)) return;
+    btn.textContent = '주문중';
+    const d = await post({ ticker, qty: p.qty });
+    alert(`${d.name} ${d.sold}주 매도 주문이 접수됐습니다.\n`
+      + (d.session === 'KRX' ? '' : '지정가라 바로 체결되지 않을 수 있습니다.\n')
+      + (d.warning ? `\n${d.warning}\n` : '')
+      + '잔고에는 약 1분 뒤 반영됩니다.');
+    atRefreshBalance();
+  } catch (e) {
+    alert('매도 실패: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '매도';
+  }
+}
+
 // ── 계좌 현황 ────────────────────────────────────────────
 function atRenderAccount() {
   const el = document.getElementById('at-account');
@@ -234,6 +270,9 @@ function atRenderAccount() {
         <div style="color:${netColor};font-weight:600;font-size:12px">${netAmt>=0?'+':''}${netAmt.toLocaleString()}원</div>
         <div style="color:${netColor};font-size:10px">${netPct>=0?'+':''}${netPct.toFixed(2)}%</div>
       </td>
+      <td style="padding:5px 4px;text-align:right">
+        <button onclick="atSellHolding('${h.ticker}', this)" style="background:var(--red);border:none;color:#fff;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap">매도</button>
+      </td>
     </tr>`;
   }).join('');
 
@@ -266,6 +305,7 @@ function atRenderAccount() {
           <th style="padding:4px 6px;text-align:right;font-weight:500">수량</th>
           <th style="padding:4px 6px;text-align:right;font-weight:500">평균→현재(원)</th>
           <th style="padding:4px 6px;text-align:right;font-weight:500">평가손익<span style="font-size:9px;font-weight:400;margin-left:2px">(수수료·세금 반영)</span></th>
+        <th></th>
         </tr></thead>
         <tbody>${holdings}</tbody>
       </table>
