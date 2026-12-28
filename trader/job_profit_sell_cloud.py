@@ -128,10 +128,12 @@ def _notify_untracked_holdings(holdings: list, own_tickers: set):
     조용히 방치되지 않도록 발견 즉시 알림. 같은 종목 계속 보유 중이면 재알림 안 하고,
     한 번 없어졌다가 다시 생기면 다시 알림."""
     untracked = {h["ticker"]: h for h in holdings if h["ticker"] not in own_tickers}
+    saved = gist_writer._read_gist_file("untracked_holdings_notified.json")
+    already = set(saved or [])
     if not untracked:
-        gist_writer._write_gist({"untracked_holdings_notified.json": []})
+        if saved != []:   # 바뀔 때만 저장 — Gist 저장 한도(시간당 100회)
+            gist_writer._write_gist({"untracked_holdings_notified.json": []})
         return
-    already = set(gist_writer._read_gist_file("untracked_holdings_notified.json") or [])
     new_tickers = set(untracked) - already
     if new_tickers:
         lines = ["⚠️ <b>시스템이 아닌 경로로 매수된 종목 발견</b>"]
@@ -141,7 +143,8 @@ def _notify_untracked_holdings(holdings: list, own_tickers: set):
         lines.append("\n조건부매수/그리드/초단타 어디에도 등록 안 된 종목이라 자동손절·익절 대상이 아닙니다.")
         notify.send("\n".join(lines))
         logger.warning("추적 안 되는 보유종목 알림 발송: %s", new_tickers)
-    gist_writer._write_gist({"untracked_holdings_notified.json": sorted(untracked.keys())})
+    if saved != sorted(untracked):
+        gist_writer._write_gist({"untracked_holdings_notified.json": sorted(untracked)})
 
 
 def auto_sell_by_rule():

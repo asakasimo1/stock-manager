@@ -299,6 +299,18 @@ class TestFundsLimit(GridTestBase):
         self.assertEqual(job["status"], "stopped")
 
 
+class TestBalanceSaveThrottle(unittest.TestCase):
+    def test_price_only_change_is_throttled(self):
+        job_balance._last_save.update(sig=None, at=0.0)
+        data = {"cash": 1, "total_eval": 10, "holdings": [], "pending_orders": []}
+        with patch.object(job_balance.gist_writer, "_write_gist", return_value=True) as w:
+            job_balance._save_account(data)
+            job_balance._save_account({**data, "total_eval": 11})
+            self.assertEqual(w.call_count, 1)
+            job_balance._save_account({**data, "cash": 2})
+            self.assertEqual(w.call_count, 2)
+
+
 class TestSaveFailure(unittest.TestCase):
     def test_no_trading_until_saved(self):
         import tempfile, pathlib

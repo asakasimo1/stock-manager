@@ -174,6 +174,32 @@ def _realized_summary(rows: list, today_str: str) -> dict:
     }
 
 
+# GitHub의 Gist 저장 한도는 시간당 100회(2026-12-28 확인, gist_update). 매분 저장하면 다른
+# 저장(그리드 주문번호 등)까지 막히므로, 내용이 바뀌면 바로·가격만 바뀌면 5분마다 저장한다.
+SAVE_INTERVAL = 300
+_last_save = {"sig": None, "at": 0.0}
+
+
+def _signature(a: dict) -> str:
+    """가격에 따라 흔들리는 값을 뺀 나머지 — 이게 같으면 급히 저장할 필요가 없다."""
+    return repr((
+        a.get("cash"), a.get("orderable_cash"), a.get("day_pnl"),
+        sorted((h["ticker"], h["qty"], h["avg_price"]) for h in a.get("holdings", [])),
+        sorted((o.get("order_no"), o.get("qty"), o.get("filled"), o.get("price"))
+               for o in a.get("pending_orders", [])),
+    ))
+
+
+def _save_account(data: dict) -> str:
+    sig = _signature(data)
+    if sig == _last_save["sig"] and time.time() - _last_save["at"] < SAVE_INTERVAL:
+        return "생략(변동 없음)"
+    if gist_writer._write_gist({"account_balance.json": data}):
+        _last_save.update(sig=sig, at=time.time())
+        return "완료"
+    return "실패"
+
+
 def _reconcile_trades(executions=None):
     """오늘자 KIS 실제 체결 전체(자동매매 + MTS 등 수동 주문)를 조회해서
     아직 거래내역(trader_trades.json)에 없는 체결만 order_no 기준 중복 없이 추가.
@@ -300,9 +326,9 @@ def main():
         daily_pnl = account_data["day_pnl_history"].get(today_str, 0)
         day_ret = round(daily_pnl / bfdy_total_eval * 100, 2) if bfdy_total_eval else 0
         account_data["day_pnl"], account_data["day_ret"] = daily_pnl, day_ret
-        ok = gist_writer._write_gist({"account_balance.json": account_data})
+        saved = _save_account(account_data)
         logger.info("잔고 Gist 업데이트 %s — 보유 %d종목  당일손익 %s원 (%+.2f%%)  미체결 %d건",
-                    "완료" if ok else "실패", len(bal["holdings"]), f"{daily_pnl:+,.0f}", day_ret, len(pending_orders))
+                    saved, len(bal["holdings"]), f"{daily_pnl:+,.0f}", day_ret, len(pending_orders))
         for h in bal["holdings"]:
             logger.info("  %s %s  %d주  평균 %d원  현재 %d원  손익 %+.2f%%",
                         h["ticker"], h["name"], h["qty"],
