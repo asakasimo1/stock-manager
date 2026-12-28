@@ -1,6 +1,7 @@
 async function initAutoTrade() {
   _restoreTradeSection('ag', false);
   atLoadConfig();
+  apLoad();
   await atLoadAll();
 
   // 잡 목록 30초마다 재로드
@@ -36,6 +37,45 @@ async function initAutoTrade() {
   }
 
   atCheckDaemonStatus();
+}
+
+// ── 추천 자동매수 ON/OFF ─────────────────────────────────
+let _apEnabled = null;   // null = 상태 확인 불가
+
+function apRender(busy) {
+  const btn = document.getElementById('ap-toggle');
+  if (!btn) return;
+  const on = _apEnabled === true;
+  const color = _apEnabled === null ? 'var(--muted)' : on ? '#16a34a' : '#dc2626';
+  btn.textContent = busy ? '저장중…' : _apEnabled === null ? '확인 실패' : on ? '🟢 켜짐' : '🛑 꺼짐';
+  btn.style.color = color;
+  btn.style.borderColor = color;
+  btn.disabled = busy || _apEnabled === null;
+}
+
+async function apLoad() {
+  try {
+    const r = await fetch('/api/auto-pick-config');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    _apEnabled = (await r.json()).enabled === true;
+  } catch (_) { _apEnabled = null; }
+  apRender(false);
+}
+
+async function apToggle() {
+  const next = _apEnabled !== true;
+  if (next && !confirm('추천 자동매수를 켭니다. 실제 계좌에서 시장가 매수가 실행됩니다. 계속할까요?')) return;
+  apRender(true);
+  try {
+    const r = await fetch('/api/auto-pick-config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    _apEnabled = d.enabled === true;
+  } catch (e) { alert('저장 실패: ' + e.message); }
+  apRender(false);
 }
 
 async function atRefreshPrices() {

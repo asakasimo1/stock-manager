@@ -40,6 +40,12 @@ def _send(msg: str):
         log.error(f"텔레그램 전송 오류: {e}")
 
 
+def _is_enabled() -> bool:
+    """대시보드의 ON/OFF 설정. 파일이 없거나 읽기에 실패하면 OFF."""
+    cfg = _read_gist("auto_pick_config.json")
+    return isinstance(cfg, dict) and cfg.get("enabled") is True
+
+
 def _register_buy_jobs(picks: list, tag: str):
     """picks 상위 TOP_N을 profit_buy_jobs.json에 시장가 매수 잡으로 등록.
     당일 이미 active/done인 티커는 건너뛴다."""
@@ -103,10 +109,17 @@ def main(tag: str):
     if datetime.now().weekday() >= 5:
         log.info("주말 — 스캔 건너뜀")
         return
+    if not _is_enabled():
+        log.info("추천 자동매수 OFF — 스캔 건너뜀 [%s]", tag)
+        return
     log.info("🎯 매수 추천 스캔 시작 [%s]", tag)
     try:
         picks = _scan_top5()
         log.info("스캔 결과: %s", [(p.get("name"), p.get("ticker")) for p in picks])
+        # 스캔하는 동안 꺼졌을 수 있으므로 등록 직전에 다시 확인
+        if not _is_enabled():
+            log.info("추천 자동매수 OFF — 등록하지 않음 [%s]", tag)
+            return
         _register_buy_jobs(picks, tag)
     except Exception as e:
         log.error("스캔 실패 [%s]: %s", tag, e, exc_info=True)
@@ -118,7 +131,10 @@ if __name__ == "__main__":
         log.info("테스트 모드 — 주말 체크 없이 즉시 1회 스캔+등록")
         picks = _scan_top5()
         log.info("스캔 결과: %s", [(p.get("name"), p.get("ticker")) for p in picks])
-        _register_buy_jobs(picks, "test")
+        if _is_enabled():
+            _register_buy_jobs(picks, "test")
+        else:
+            log.info("추천 자동매수 OFF — 등록하지 않음 [test]")
     else:
         # GitHub Actions에서 08:50/11:00/14:00 KST 크론으로 1회씩 실행됨
         tag = datetime.now().strftime("%H%M")

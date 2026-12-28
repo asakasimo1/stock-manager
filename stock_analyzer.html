@@ -872,6 +872,16 @@
     <!-- JS(atLoadToday)가 채움 -->
   </div>
 
+  <!-- ── 추천 자동매수 ON/OFF ─────────────────────── -->
+  <div style="background:var(--surface);border:2px solid #2563eb;border-radius:14px;padding:14px 18px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:12px">
+    <div>
+      <div style="font-size:14px;font-weight:700;color:#2563eb">🤖 추천 자동매수</div>
+      <div style="font-size:11px;color:var(--muted);margin-top:3px">켜면 평일 3회, 추천 상위 5종목을 종목당 5만원 시장가로 자동 매수합니다. 끄면 대기 중인 추천 매수도 취소됩니다.</div>
+    </div>
+    <button id="ap-toggle" onclick="apToggle()" disabled
+      style="flex-shrink:0;min-width:92px;padding:10px 14px;border-radius:10px;border:2px solid var(--border);background:var(--bg);color:var(--muted);font-weight:700;font-size:13px;cursor:pointer">확인중…</button>
+  </div>
+
   <!-- ── 주식 그리드 트레이딩 섹션 ─────────────────────── -->
   <div style="background:var(--surface);border:2px solid #7c3aed;border-radius:14px;overflow:hidden;margin-bottom:10px">
     <div onclick="toggleTradeSection('ag')" style="padding:14px 18px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;background:#7c3aed18">

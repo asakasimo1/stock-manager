@@ -4,6 +4,7 @@
  * ── 주식 자동매매 잡 (기존 profit-jobs.js 통합) ──
  * GET/POST/DELETE /api/profit-sell   → profit_sell_jobs.json
  * GET/POST/DELETE /api/profit-buy    → profit_buy_jobs.json
+ * GET/POST        /api/auto-pick-config → auto_pick_config.json (추천 자동매수 ON/OFF)
  *
  * ── 코인 자동매매 잡 CRUD ──
  * GET/POST/DELETE /api/coin-buy      → coin_buy_jobs.json
@@ -170,6 +171,42 @@ async function triggerGHAction(ghToken, jobName) {
     }
   );
   return r.ok;
+}
+
+// ══════════════════════════════════════════════════════════
+// 추천 자동매수 ON/OFF (auto_buy_picks.py가 읽음, 기본값 OFF)
+// ══════════════════════════════════════════════════════════
+async function handleAutoPickConfig(req, res, gistId, ghToken) {
+  const FILENAME = 'auto_pick_config.json';
+  res.setHeader('Cache-Control', 'no-store');
+
+  // 다른 인스턴스의 20초 캐시가 직전 상태를 보여주지 않도록 강제 조회
+  const gist = await fetchGist(gistId, ghToken, true);
+  if (!gist) return res.status(502).json({ error: '설정 조회 실패' });
+  const parse = (name, fallback) => {
+    try { return JSON.parse(gist.files?.[name]?.content) ?? fallback; } catch { return fallback; }
+  };
+
+  if (req.method === 'GET') {
+    return res.status(200).json({ enabled: parse(FILENAME, {}).enabled === true });
+  }
+
+  if (req.method === 'POST') {
+    const enabled = req.body?.enabled === true;
+    const files = { [FILENAME]: { enabled, updated_at: nowKst() } };
+    if (!enabled) {
+      // 끌 때는 아직 체결 안 된 추천 매수 대기 건도 함께 취소
+      const jobs = parse('profit_buy_jobs.json', null);
+      if (Array.isArray(jobs)) {
+        files['profit_buy_jobs.json'] = jobs.map(j =>
+          j.status === 'active' && String(j.source || '').startsWith('auto_pick')
+            ? { ...j, status: 'cancelled', cancelled_at: nowKst() } : j);
+      }
+    }
+    const ok = await writeGistFiles(gistId, ghToken, files);
+    return res.status(ok ? 200 : 500).json(ok ? { enabled } : { error: '저장 실패' });
+  }
+  return res.status(405).json({ error: 'Method not allowed' });
 }
 
 // ══════════════════════════════════════════════════════════
@@ -977,6 +1014,7 @@ export default async function handler(req, res) {
   if (url.includes('scalp-auto-config')) return handleScalpAutoConfig(req, res, gistId, ghToken);
   if (url.includes('scalp-control')) return handleScalpControl(req, res, gistId, ghToken);
   if (url.includes('scalp-coin') || url.includes('scalp-stock')) return handleScalpJobs(req, res, url, gistId, ghToken);
+  if (url.includes('auto-pick-config')) return handleAutoPickConfig(req, res, gistId, ghToken);
   if (url.includes('profit-'))     return handleStockJobs(req, res, url, gistId, ghToken);
   if (url.includes('stock-grid'))  return handleStockGridJobs(req, res, gistId, ghToken);
 
