@@ -480,6 +480,8 @@ const _gridChartToken       = {};   // containerId → 최신 렌더 호출 토�
 const _gridChartTimeframe   = {};   // containerId → 현재 선택된 시간대(기본 '10m')
 const _gridChartLastArgs    = {};   // containerId → 마지막 렌더 인자(시간대 전환 시 즉시 재렌더용)
 
+const _isPricedCandle = c => c.open > 0 && c.high > 0 && c.low > 0 && c.close > 0;
+
 async function _fetchGridCandles(ticker, isCoin, timeframe) {
   const tf = timeframe || '10m';
   const cacheKey = `${ticker}:${tf}`;
@@ -500,12 +502,14 @@ async function _fetchGridCandles(ticker, isCoin, timeframe) {
     }
     const r = await fetch(url);
     const d = await r.json();
-    const fresh = Array.isArray(d.candles) ? d.candles : [];
+    // 거래가 없는 시간대(NXT 비대상 종목 등)는 0원 봉이 내려온다 — 그대로 그리면 세로축이
+    // 0원부터 잡혀 격자 눈금이 2만원 단위가 되고 캔들이 눌린다
+    const fresh = (Array.isArray(d.candles) ? d.candles : []).filter(_isPricedCandle);
 
     let candles = fresh;
     if (_GRID_INTRADAY_TF.includes(tf) && fresh.length) {
       const merged = new Map();
-      for (const c of _gridCandleHistLoad(cacheKey)) merged.set(c.time, c);
+      for (const c of _gridCandleHistLoad(cacheKey).filter(_isPricedCandle)) merged.set(c.time, c); // 저장분의 0원 봉도 제거
       for (const c of fresh) merged.set(c.time, c); // 진행 중인 봉은 최신값으로 덮어씀
       candles = [...merged.values()].sort((a, b) => a.time - b.time);
       if (candles.length > 300) candles = candles.slice(-300); // 무한 누적 방지
