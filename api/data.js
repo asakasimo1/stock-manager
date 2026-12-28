@@ -287,7 +287,6 @@ export default async function handler(req, res) {
         holdings,
         pending_orders: pendingOrders,
       };
-      if (gistId && ghToken) updateGist(gistId, ghToken, ghHeaders, account_balance);
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).json({ account_balance });
     } catch (e) {

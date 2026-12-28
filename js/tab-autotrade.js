@@ -206,14 +206,14 @@ function atRenderAccount() {
   const SELL_FEE = 0.00195;   // 매도 수수료 0.015% + 증권거래세 0.18%
   const pnlColor   = a.day_pnl >= 0 ? 'var(--green)' : 'var(--red)';
 
-  // 평가손익 합계 (수수료제외)
+  // 평가손익 합계 (보유 전 종목, 수수료·세금 반영)
   const totalNetAmt = Math.round((a.holdings || []).reduce((sum, h) => {
     return sum + (h.eval_price * (1 - SELL_FEE) * h.qty) - (h.avg_price * (1 + BUY_FEE) * h.qty);
   }, 0));
   const totalNetColor = totalNetAmt >= 0 ? 'var(--green)' : 'var(--red)';
 
   const holdings = (a.holdings || []).map(h => {
-    // 평가손익(수수료제외): 실제 매도 시 수수료+거래세 차감 후 손익금액
+    // 평가손익(수수료·세금 반영): 실제 매도 시 수수료+거래세 차감 후 손익금액
     const costBasis = h.avg_price * (1 + BUY_FEE) * h.qty;
     const netProc   = h.eval_price * (1 - SELL_FEE) * h.qty;
     const netAmt    = Math.round(netProc - costBasis);
@@ -246,8 +246,8 @@ function atRenderAccount() {
           <div style="font-size:11px;font-weight:700;color:var(--text);white-space:nowrap">${a.total_eval.toLocaleString()}원</div>
         </div>
         <div style="flex:1;padding:6px 4px;text-align:center;border-right:1px solid var(--border);min-width:0">
-          <div style="font-size:9px;color:var(--muted);margin-bottom:2px;white-space:nowrap">예수금</div>
-          <div style="font-size:11px;font-weight:700;color:var(--text);white-space:nowrap">${a.cash.toLocaleString()}원</div>
+          <div style="font-size:9px;color:var(--muted);margin-bottom:2px;white-space:nowrap">매수가능금액</div>
+          <div style="font-size:11px;font-weight:700;color:var(--text);white-space:nowrap">${typeof a.orderable_cash === 'number' ? a.orderable_cash.toLocaleString() + '원' : '-'}</div>
         </div>
         <div style="flex:1;padding:6px 4px;text-align:center;border-right:1px solid var(--border);min-width:0">
           <div style="font-size:9px;color:var(--muted);margin-bottom:2px;white-space:nowrap">당일손익</div>
@@ -257,7 +257,7 @@ function atRenderAccount() {
         <div style="flex:1;padding:6px 4px;text-align:center;min-width:0">
           <div style="font-size:9px;color:var(--muted);margin-bottom:2px;white-space:nowrap">평가손익</div>
           <div style="font-size:11px;font-weight:700;color:${totalNetColor};white-space:nowrap">${totalNetAmt>=0?'+':''}${totalNetAmt.toLocaleString()}원</div>
-          <div style="font-size:9px;color:var(--muted)">수수료제외</div>
+          <div style="font-size:9px;color:var(--muted)">수수료·세금 반영</div>
         </div>
       </div>
       ${holdings ? `<table style="width:100%;border-collapse:collapse">
@@ -265,7 +265,7 @@ function atRenderAccount() {
           <th style="padding:4px 6px;text-align:left;font-weight:500">코드 / 종목명</th>
           <th style="padding:4px 6px;text-align:right;font-weight:500">수량</th>
           <th style="padding:4px 6px;text-align:right;font-weight:500">평균→현재(원)</th>
-          <th style="padding:4px 6px;text-align:right;font-weight:500">평가손익<span style="font-size:9px;font-weight:400;margin-left:2px">(수수료제외)</span></th>
+          <th style="padding:4px 6px;text-align:right;font-weight:500">평가손익<span style="font-size:9px;font-weight:400;margin-left:2px">(수수료·세금 반영)</span></th>
         </tr></thead>
         <tbody>${holdings}</tbody>
       </table>

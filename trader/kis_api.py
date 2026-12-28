@@ -619,6 +619,31 @@ def get_balance() -> dict:
     }
 
 
+def get_orderable_cash() -> int:
+    """미수 없이 지금 매수할 수 있는 금액(nrcvb_buy_amt, TTTC8908R).
+
+    get_balance()의 cash(dnca_tot_amt)는 결제(D+2) 전 매수대금이 빠지지 않은
+    예수금총액이라 실제 매수 가능 금액보다 크게 나온다.
+    """
+    cano, acnt = _account_parts()
+    tr_id = "VTTC8908R" if PAPER else "TTTC8908R"
+    resp = _api_get(
+        f"{BASE_URL}/uapi/domestic-stock/v1/trading/inquire-psbl-order",
+        headers=_headers(tr_id, {"tr_cont": ""}),
+        params={
+            "CANO": cano, "ACNT_PRDT_CD": acnt,
+            "PDNO": "", "ORD_UNPR": "", "ORD_DVSN": "01",
+            "CMA_EVLU_AMT_ICLD_YN": "N", "OVRS_ICLD_YN": "N",
+        },
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("rt_cd") != "0":
+        raise RuntimeError(f"매수가능 조회 실패: {data.get('msg1')}")
+    return int(data["output"]["nrcvb_buy_amt"])
+
+
 # ─────────────────────────────────────────
 # 3. 주문 실행
 # ─────────────────────────────────────────

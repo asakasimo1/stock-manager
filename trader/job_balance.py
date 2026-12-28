@@ -241,10 +241,17 @@ def main():
             logger.warning("미체결 주문 조회 실패: %s", e)
             pending_orders = []
 
+        try:
+            orderable_cash = kis_api.get_orderable_cash()
+        except Exception as e:
+            logger.warning("매수가능금액 조회 실패: %s", e)
+            orderable_cash = None
+
         now_kst = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
         account_data = {
             "updated_at": now_kst,
-            "cash":       bal["cash"],
+            "cash":       bal["cash"],            # 예수금총액(결제 전 매수대금 미차감)
+            "orderable_cash": orderable_cash,     # 실제 매수 가능 금액(화면 표시용)
             "total_eval": bal["total_eval"],
             "day_pnl":    daily_pnl,
             "day_ret":    day_ret,
