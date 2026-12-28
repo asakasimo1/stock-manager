@@ -428,7 +428,8 @@ async function ctRefreshPrices() {
       const cur       = d.trade_price;
       const chgPct    = (d.signed_change_rate * 100).toFixed(2);
       const priceText = `${cur.toLocaleString()}원 (${chgPct >= 0 ? '+' : ''}${chgPct}%)`;
-      _ctPriceCache[job.ticker] = { ..._ctPriceCache[job.ticker], priceText, cur };
+      const day = d.high_price > 0 ? { high: d.high_price, low: d.low_price } : null;
+      _ctPriceCache[job.ticker] = { ..._ctPriceCache[job.ticker], priceText, cur, day };
 
       const curEl = document.getElementById(`ct-grid-curprice-${job.id}`);
       if (curEl) curEl.textContent = `현재가 ${priceText}`;
@@ -1138,9 +1139,10 @@ function ctRenderGridJobs() {
           <span style="font-weight:700">${j.name}</span>
           <span style="color:var(--muted);font-size:11px;margin-left:6px">${j.ticker}</span>
           <span id="ct-grid-curprice-${j.id}" style="color:#8b5cf6;font-size:12px;font-weight:700;margin-left:8px">${_ctPriceCache[j.ticker]?.priceText ? `현재가 ${_ctPriceCache[j.ticker].priceText}` : '현재가 조회중...'}</span>
+          ${_ctPriceCache[j.ticker]?.day ? `<div style="font-size:11px;margin-top:2px;color:var(--muted)">금일 최고 <b style="color:#ef4444">${_ctPriceCache[j.ticker].day.high.toLocaleString()}원</b> · 최저 <b style="color:#3b82f6">${_ctPriceCache[j.ticker].day.low.toLocaleString()}원</b> <span style="font-size:10px">(09시 기준)</span></div>` : ''}
         </div>
         <div style="display:flex;gap:6px;align-items:center">
-          <span style="color:${statusColor};font-size:12px;font-weight:600">${statusLabel}</span>
+          <span style="color:${statusColor};font-size:12px;font-weight:600">${statusLabel}${j.buy_paused ? ' · 잔액부족 매수중지' : ''}</span>
           ${canStop ? `<button onclick="ctToggleGridEdit('${j.id}')"
             style="padding:2px 9px;border:1px solid var(--border);border-radius:5px;background:none;font-size:11px;color:var(--muted);cursor:pointer">${_cgEditingId === j.id ? '닫기' : '편집'}</button>` : ''}
           ${canStop ? `<button onclick="ctStopGridJob('${j.id}','${j.name}')"

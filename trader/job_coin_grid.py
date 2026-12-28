@@ -13,9 +13,11 @@
 
 설정 파일 (Gist): coin_grid_jobs.json
 """
+import json
 import logging
 import math
 import time
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 import upbit_api
@@ -167,6 +169,54 @@ def _rebalance_grid(job: dict, grids: list, cur_price: float) -> bool:
     return changed
 
 
+FUNDS_FAIL_LIMIT = 3   # 잔액 부족이 이만큼 반복되면 새 매수 중단
+# Gist 저장에 실패한 잡 상태를 보관 — 저장되기 전까지는 새 주문을 내지 않는다
+UNSAVED_FILE = Path(__file__).with_name("coin_grid_unsaved.json")
+
+
+class BuyPaused(Exception):
+    pass
+
+
+def _place_buy(job: dict, **order) -> dict:
+    """그리드 매수 주문. 잔액 부족이 연속 FUNDS_FAIL_LIMIT번이면 job.buy_paused를 켠다."""
+    if job.get("buy_paused"):
+        raise BuyPaused("잔액 부족으로 매수 중지 상태")
+    try:
+        r = upbit_api.place_order(market=job["ticker"], side="bid", **order)
+    except Exception as e:
+        if "insufficient_funds" in str(e):
+            job["funds_fail_count"] = job.get("funds_fail_count", 0) + 1
+            logger.warning("  잔액 부족 %d/%d — %s", job["funds_fail_count"], FUNDS_FAIL_LIMIT, job["ticker"])
+            if job["funds_fail_count"] >= FUNDS_FAIL_LIMIT:
+                job["buy_paused"] = True
+        raise
+    job.pop("funds_fail_count", None)
+    return r
+
+
+def _apply_buy_pause(job: dict) -> bool:
+    """매수 중지된 잡의 후처리. 보유 코인의 매도 주문은 건드리지 않고, 보유·대기 주문이
+    하나도 없으면 그리드를 중지한다. 잡이 바뀌면 True."""
+    if not job.get("buy_paused") or job.get("status") != "active":
+        return False
+    changed = False
+    name = job.get("name", job.get("ticker", "?"))
+    busy = any(g.get("buy_uuid") or g.get("sell_uuid")
+               or g.get("coin_qty", 0) > 0 and g.get("state") != "buy_waiting"
+               for g in job.get("grids", []))
+    if not job.get("paused_notified"):
+        job["paused_notified"] = True
+        changed = True
+        notify.send(f"⛔ <b>코인 그리드 매수 중지</b>  {name}\n  잔액 부족 {FUNDS_FAIL_LIMIT}회 — "
+                    + ("남은 매도 주문만 유지합니다" if busy else "그리드를 중지합니다"))
+    if not busy:
+        job["status"] = "stopped"
+        changed = True
+        logger.warning("잔액 부족으로 그리드 중지: %s", name)
+    return changed
+
+
 def _buy_qty(krw: float, price: float) -> float:
     # ceil 사용: 수수료 차감 없이 올림 → 주문금액이 krw 이상 보장
     qty = math.ceil(krw / price * 1e8) / 1e8
@@ -175,7 +225,7 @@ def _buy_qty(krw: float, price: float) -> float:
     return max(qty, min_qty)
 
 
-def _fill_one_idle(grids: list, ticker: str, cur_price: float, krw_per_grid: float) -> bool:
+def _fill_one_idle(grids: list, job: dict, cur_price: float, krw_per_grid: float) -> bool:
     """현재가 이하 idle 격자 중 가장 가까운 1개에 매수 주문 등록.
     성공 True / 잔액·rate-limit 등으로 불가 False 반환."""
     candidates = sorted(
@@ -183,14 +233,13 @@ def _fill_one_idle(grids: list, ticker: str, cur_price: float, krw_per_grid: flo
         key=lambda g: -float(g["level"])  # 현재가에 가장 가까운 순
     )
     for grid in candidates:
+        if job.get("buy_paused"):
+            return False
         level = float(grid["level"])
         try:
             order_price = upbit_api.round_bid_price(level)
             coin_qty    = _buy_qty(krw_per_grid, order_price)
-            r = upbit_api.place_order(
-                market=ticker, side="bid", ord_type="limit",
-                price=order_price, volume=coin_qty
-            )
+            r = _place_buy(job, ord_type="limit", price=order_price, volume=coin_qty)
             grid.update(state="buy_waiting", buy_uuid=r["uuid"],
                         coin_qty=coin_qty, last_buy_price=order_price)
             logger.info("  매수 보충 %s원 UUID:%s", f"{order_price:,.0f}", r["uuid"][:8])
@@ -340,7 +389,7 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
     if not already_holding:
         try:
             time.sleep(0.12)
-            r0 = upbit_api.place_order(market=ticker, side="bid", ord_type="price", price=krw_per_grid)
+            r0 = _place_buy(job, ord_type="price", price=krw_per_grid)
             time.sleep(0.3)
             fill = upbit_api.get_order(r0["uuid"])
             coin_qty_exec  = float(fill.get("executed_volume") or 0)
@@ -363,7 +412,7 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
         except Exception as e:
             logger.error("  초기 시장가매수 실패(지정가 사다리만으로 시작): %s", e)
 
-    funds_exhausted = False
+    funds_exhausted = bool(job.get("buy_paused"))
     for level in levels:
         grid = {
             "level":           level,
@@ -379,10 +428,7 @@ def initialize_grid(job: dict, carried: list = None) -> bool:
                 order_price = upbit_api.round_bid_price(level)
                 coin_qty    = _buy_qty(krw_per_grid, order_price)
                 time.sleep(0.12)  # 429 방지
-                r = upbit_api.place_order(
-                    market=ticker, side="bid", ord_type="limit",
-                    price=order_price, volume=coin_qty
-                )
+                r = _place_buy(job, ord_type="limit", price=order_price, volume=coin_qty)
                 grid.update(state="buy_waiting", buy_uuid=r["uuid"],
                             coin_qty=coin_qty, last_buy_price=order_price)
                 logger.info("  매수 등록 %s원 %.8f개 UUID:%s",
@@ -444,6 +490,7 @@ def process_grid(job: dict) -> bool:
     grids        = job.get("grids", [])
 
     changed          = False
+    pause_before     = (job.get("funds_fail_count"), job.get("buy_paused"))
     idle_registered  = 0
     MAX_IDLE_PER_CYCLE = 3    # 사이클당 idle 재등록 최대 3건 (429 방지)
 
@@ -572,7 +619,7 @@ def process_grid(job: dict) -> bool:
                                 coin_qty, r["uuid"][:8])
                     # 매수 슬롯 1개 비었으므로 idle에서 즉시 보충
                     if buy_waiting_count() < MAX_ACTIVE_BUYS:
-                        if _fill_one_idle(grids, ticker, avg_price, krw_per_grid):
+                        if _fill_one_idle(grids, job, avg_price, krw_per_grid):
                             changed = True
                 except Exception as e:
                     logger.error("  격자 %s원 매도 등록 실패: %s", f"{level:,.0f}", e)
@@ -661,7 +708,9 @@ def process_grid(job: dict) -> bool:
                              "profit": round(pnl, 2)})
                 if len(hist) > 500:
                     job["trade_history"] = hist[-500:]
-                grid.update(sell_uuid="")
+                # 팔린 수량은 바로 비운다 — 재매수가 실패하면 idle+수량이 남아
+                # 보유분으로 오인될 수 있음
+                grid.update(state="idle", sell_uuid="", coin_qty=0)
                 changed = True
                 logger.info("★ 매도체결 @ %s원 순수익 %+.0f원 (누적 %+.0f원 / %d회)",
                             f"{sell_exec:,.0f}", pnl,
@@ -673,16 +722,13 @@ def process_grid(job: dict) -> bool:
                 try:
                     order_price = upbit_api.round_bid_price(level)
                     coin_qty2   = _buy_qty(krw_per_grid, order_price)
-                    r = upbit_api.place_order(
-                        market=ticker, side="bid", ord_type="limit",
-                        price=order_price, volume=coin_qty2
-                    )
+                    r = _place_buy(job, ord_type="limit", price=order_price, volume=coin_qty2)
                     grid.update(state="buy_waiting", buy_uuid=r["uuid"],
                                 coin_qty=coin_qty2, last_buy_price=order_price)
                     logger.info("  재매수 등록 %s원 UUID:%s", f"{order_price:,.0f}", r["uuid"][:8])
                     # 재매수 후에도 슬롯 여유가 있으면 idle 보충
                     if buy_waiting_count() < MAX_ACTIVE_BUYS:
-                        if _fill_one_idle(grids, ticker, sell_exec, krw_per_grid):
+                        if _fill_one_idle(grids, job, sell_exec, krw_per_grid):
                             changed = True
                 except Exception as e:
                     grid.update(state="idle")
@@ -711,17 +757,14 @@ def process_grid(job: dict) -> bool:
                 continue  # 이미 최대 매수 주문 수 도달
             if cur_price is None:
                 continue  # 선행 조회 실패 시 idle 처리 건너뜀
-            if level < cur_price:
+            if level < cur_price and not job.get("buy_paused"):
                 idle_registered += 1  # 성공/실패 무관하게 시도 횟수 카운트
                 try:
                     order_price = upbit_api.round_bid_price(level)
                     coin_qty    = _buy_qty(krw_per_grid, order_price)
                     if idle_registered > 1:
                         time.sleep(0.15)  # 연속 주문 시 rate limit 회피
-                    r = upbit_api.place_order(
-                        market=ticker, side="bid", ord_type="limit",
-                        price=order_price, volume=coin_qty
-                    )
+                    r = _place_buy(job, ord_type="limit", price=order_price, volume=coin_qty)
                     grid.update(state="buy_waiting", buy_uuid=r["uuid"],
                                 coin_qty=coin_qty, last_buy_price=order_price)
                     changed = True
@@ -743,6 +786,11 @@ def process_grid(job: dict) -> bool:
     # 루프 도중이 아니라 끝난 뒤 1회만 정렬 — 순회 중 정렬하면 인덱스 기반
     # enumerate가 같은 격자를 두 번 처리하거나 건너뛸 수 있음.
     grids.sort(key=lambda g: float(g["level"]))
+
+    if (job.get("funds_fail_count"), job.get("buy_paused")) != pause_before:
+        changed = True
+    if _apply_buy_pause(job):
+        changed = True
 
     return changed
 
@@ -1234,6 +1282,39 @@ def seed_held_inventory(job: dict, qty: float) -> bool:
 # 메인
 # ─────────────────────────────────────────
 
+def _save_jobs(jobs: list) -> bool:
+    if gist_writer._write_gist({"coin_grid_jobs.json": jobs}):
+        UNSAVED_FILE.unlink(missing_ok=True)
+        return True
+    first = not UNSAVED_FILE.exists()
+    UNSAVED_FILE.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+    if first:
+        notify.send("⚠️ <b>코인 그리드 상태 저장 실패</b>\n  저장될 때까지 새 주문을 보류합니다")
+    return False
+
+
+def _merge_unsaved(unsaved: list, remote: list) -> list:
+    """저장 못 한 상태(주문 UUID 포함)를 최신 Gist에 합친다. 그 사이 사용자가 중단·삭제한
+    잡은 stopping으로 두어 걸려 있는 주문을 취소시킨다."""
+    key = lambda j: (j.get("id"), j.get("ticker"), j.get("created_at"))
+    mine = {key(j): j for j in unsaved}
+    live = lambda j: any(g.get("buy_uuid") or g.get("sell_uuid") for g in j.get("grids", []))
+    merged = []
+    for r in remote:
+        u = mine.pop(key(r), None)
+        if u is None:
+            merged.append(r)
+            continue
+        status = u.get("status")
+        if r.get("status") in ("stopping", "reinit"):
+            status = r["status"]
+        elif r.get("status") == "stopped" and live(u):
+            status = "stopping"
+        merged.append({**u, "status": status})
+    merged += [{**u, "status": "stopping"} for u in mine.values() if live(u)]
+    return merged
+
+
 def main():
     logger.info("그리드 잡 체크 시작")
 
@@ -1241,103 +1322,111 @@ def main():
     if jobs is None:
         logger.error("그리드 잡 읽기 실패")
         return
+    if UNSAVED_FILE.exists():
+        jobs = _merge_unsaved(json.loads(UNSAVED_FILE.read_text(encoding="utf-8")), jobs)
+        if not _save_jobs(jobs):
+            logger.error("이전 그리드 상태 저장이 아직 실패 — 이번 사이클 주문 보류")
+            return
     if not jobs:
         logger.info("등록된 그리드 잡 없음")
         return
 
     changed = False
+    try:
+        for job in jobs:
+            status = job.get("status", "active")
+            name   = job.get("name", job.get("ticker", "?"))
 
-    for job in jobs:
-        status = job.get("status", "active")
-        name   = job.get("name", job.get("ticker", "?"))
-
-        if status == "stopping":
-            logger.info("그리드 중단 처리: %s", name)
-            stop_grid(job)
-            changed = True
-
-        elif status == "reinit":
-            logger.info("그리드 재초기화: %s", name)
-            carried = _extract_held_inventory(job)  # stop_grid 전에 보유물량 원가 회수
-            stop_grid(job)          # 기존 주문 전부 취소
-            job["status"] = "init"  # stop_grid 가 stopped 로 바꾼 것을 init 으로 재설정
-            if initialize_grid(job, carried=carried):
+            if status == "stopping":
+                logger.info("그리드 중단 처리: %s", name)
+                stop_grid(job)
                 changed = True
-                if _sync_orphan_coins(job):
-                    changed = True
-            else:
-                changed = True      # stop 만 됐어도 저장 필요
 
-        elif status in ("init",) or (status == "active" and not job.get("grids")):
-            # grids:[] 상태에서도 이탈 체크 (escaped_at 미설정 버그 수정) — 보유
-            # 코인이 없는 상태라 손절 대상은 없지만, 일관성을 위해 동일 진입점 사용.
-            if status == "active":
-                try:
-                    cur_p = upbit_api.get_price(job["ticker"])["price"]
-                    if _check_grid_safety(job, cur_p):
-                        changed = True
-                except Exception as e:
-                    logger.warning("이탈 체크 실패 %s: %s", name, e)
-
-            if job.get("status") == "reinit":
-                logger.info("그리드 재초기화 실행: %s", name)
-                carried = _extract_held_inventory(job)
-                stop_grid(job)
-                job["status"] = "init"
+            elif status == "reinit":
+                logger.info("그리드 재초기화: %s", name)
+                carried = _extract_held_inventory(job)  # stop_grid 전에 보유물량 원가 회수
+                stop_grid(job)          # 기존 주문 전부 취소
+                job["status"] = "init"  # stop_grid 가 stopped 로 바꾼 것을 init 으로 재설정
                 if initialize_grid(job, carried=carried):
                     changed = True
                     if _sync_orphan_coins(job):
                         changed = True
                 else:
-                    changed = True
-            elif not job.get("escaped_at"):
-                logger.info("그리드 초기화: %s", name)
-                if initialize_grid(job):
-                    changed = True
-                    if _sync_orphan_coins(job):
-                        changed = True
-            else:
-                logger.info("이탈 감지 후 reinit 대기 중: %s", name)
+                    changed = True      # stop 만 됐어도 저장 필요
 
-        elif status == "active":
-            logger.info("그리드 처리: %s", name)
-            is_escaped = False
-            # 이탈 감지 + 손절(stop_loss_on_escape) + 자동재설정(auto_reinit_minutes)
-            # — 2026-08-22 수정: auto_reinit_minutes 설정 여부와 무관하게 항상 평가.
-            # 예전엔 이 블록 전체가 auto_reinit_minutes 설정된 잡에서만 돌아서,
-            # stop_loss_on_escape만 켜고 auto_reinit_minutes를 안 쓴 잡은 손절
-            # 안전장치 자체가 영구히 발동 안 하는 버그가 있었음(_check_grid_safety
-            # 주석 참고, 사용자가 반복 리포트).
-            if job.get("grids"):
-                try:
-                    cur_for_reinit = upbit_api.get_price(job["ticker"])["price"]
-                    if _check_grid_safety(job, cur_for_reinit):
-                        changed = True
-                    is_escaped = bool(job.get("escaped_at"))  # 이탈 중이면 True
-                except Exception as e:
-                    logger.warning("이탈 체크 현재가 조회 실패 %s: %s", name, e)
+            elif status in ("init",) or (status == "active" and not job.get("grids")):
+                # grids:[] 상태에서도 이탈 체크 (escaped_at 미설정 버그 수정) — 보유
+                # 코인이 없는 상태라 손절 대상은 없지만, 일관성을 위해 동일 진입점 사용.
+                if status == "active":
+                    try:
+                        cur_p = upbit_api.get_price(job["ticker"])["price"]
+                        if _check_grid_safety(job, cur_p):
+                            changed = True
+                    except Exception as e:
+                        logger.warning("이탈 체크 실패 %s: %s", name, e)
 
-            # reinit 전환된 경우 즉시 처리
-            if job.get("status") == "reinit":
-                logger.info("그리드 재초기화 실행 (이탈 자동 재설정): %s", name)
-                carried = _extract_held_inventory(job)
-                stop_grid(job)
-                job["status"] = "init"
-                if initialize_grid(job, carried=carried):
-                    changed = True
-                    if _sync_orphan_coins(job):
+                if job.get("status") == "reinit":
+                    logger.info("그리드 재초기화 실행: %s", name)
+                    carried = _extract_held_inventory(job)
+                    stop_grid(job)
+                    job["status"] = "init"
+                    if initialize_grid(job, carried=carried):
                         changed = True
+                        if _sync_orphan_coins(job):
+                            changed = True
+                    else:
+                        changed = True
+                elif not job.get("escaped_at"):
+                    logger.info("그리드 초기화: %s", name)
+                    if initialize_grid(job):
+                        changed = True
+                        if _sync_orphan_coins(job):
+                            changed = True
                 else:
-                    changed = True
-            elif is_escaped:
-                # 이탈 중 — 새 매수 주문 등록 방지
-                logger.info("이탈 대기 중 — 그리드 처리 스킵: %s", name)
-            else:
-                if process_grid(job):
-                    changed = True
+                    logger.info("이탈 감지 후 reinit 대기 중: %s", name)
 
-    if changed:
-        gist_writer._write_gist({"coin_grid_jobs.json": jobs})
+            elif status == "active":
+                logger.info("그리드 처리: %s", name)
+                is_escaped = False
+                # 이탈 감지 + 손절(stop_loss_on_escape) + 자동재설정(auto_reinit_minutes)
+                # — 2026-08-22 수정: auto_reinit_minutes 설정 여부와 무관하게 항상 평가.
+                # 예전엔 이 블록 전체가 auto_reinit_minutes 설정된 잡에서만 돌아서,
+                # stop_loss_on_escape만 켜고 auto_reinit_minutes를 안 쓴 잡은 손절
+                # 안전장치 자체가 영구히 발동 안 하는 버그가 있었음(_check_grid_safety
+                # 주석 참고, 사용자가 반복 리포트).
+                if job.get("grids"):
+                    try:
+                        cur_for_reinit = upbit_api.get_price(job["ticker"])["price"]
+                        if _check_grid_safety(job, cur_for_reinit):
+                            changed = True
+                        is_escaped = bool(job.get("escaped_at"))  # 이탈 중이면 True
+                    except Exception as e:
+                        logger.warning("이탈 체크 현재가 조회 실패 %s: %s", name, e)
+
+                # reinit 전환된 경우 즉시 처리
+                if job.get("status") == "reinit":
+                    logger.info("그리드 재초기화 실행 (이탈 자동 재설정): %s", name)
+                    carried = _extract_held_inventory(job)
+                    stop_grid(job)
+                    job["status"] = "init"
+                    if initialize_grid(job, carried=carried):
+                        changed = True
+                        if _sync_orphan_coins(job):
+                            changed = True
+                    else:
+                        changed = True
+                elif is_escaped:
+                    # 이탈 중 — 새 매수 주문 등록 방지
+                    logger.info("이탈 대기 중 — 그리드 처리 스킵: %s", name)
+                else:
+                    if process_grid(job):
+                        changed = True
+    except Exception:
+        changed = True   # 처리 중 오류가 나도 이미 낸 주문은 기록해야 한다
+        raise
+    finally:
+        if changed:
+            _save_jobs(jobs)
 
     logger.info("그리드 잡 체크 완료")
 

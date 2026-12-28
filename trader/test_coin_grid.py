@@ -321,5 +321,68 @@ class TestPhantomQtyWriteOff(unittest.TestCase):
         self.assertAlmostEqual(job["grid_owned_qty"], 20.0, places=8)
 
 
+class TestFundsLimit(unittest.TestCase):
+    def _run(self, grids, cycles=6):
+        job = make_job(grids=grids)
+        calls = []
+
+        def reject(**k):
+            if k["side"] == "bid":
+                calls.append(k)
+                raise RuntimeError("insufficient_funds_bid")
+            return {"uuid": "s"}
+        with patch.object(jcg.upbit_api, "get_price", return_value={"price": 1100}), \
+             patch.object(jcg.upbit_api, "place_order", side_effect=reject), \
+             patch.object(jcg.upbit_api, "get_order", return_value={"state": "wait"}), \
+             patch.object(jcg.notify, "send"), patch.object(jcg.time, "sleep"):
+            for _ in range(cycles):
+                jcg.process_grid(job)
+        return job, calls
+
+    @staticmethod
+    def _g(level, state="idle", sell="", qty=0):
+        return {"level": level, "state": state, "buy_uuid": "", "sell_uuid": sell,
+                "coin_qty": qty, "last_buy_price": level, "last_sell_price": level + 20}
+
+    def test_stops_after_three_failures(self):
+        job, calls = self._run([self._g(1000), self._g(1050)])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(job["status"], "stopped")
+
+    def test_keeps_sell_order_when_holding(self):
+        job, calls = self._run([self._g(1000), self._g(1090, "sell_waiting", "u1", 1.0)])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(job["status"], "active")
+        self.assertEqual(job["grids"][-1]["sell_uuid"], "u1")
+
+
+class TestSaveFailure(unittest.TestCase):
+    def test_no_trading_until_saved(self):
+        import tempfile, pathlib
+        tmp = pathlib.Path(tempfile.mkdtemp()) / "u.json"
+        remote = [{"id": "1", "ticker": "KRW-TEST", "status": "init", "grids": []}]
+        placed = []
+
+        def init(job, carried=None):
+            placed.append(1)
+            job.update(status="active", grids=[{"level": 1, "state": "buy_waiting", "buy_uuid": "B1", "sell_uuid": ""}])
+            return True
+        with patch.object(jcg, "UNSAVED_FILE", tmp), patch.object(jcg.notify, "send"), \
+             patch.object(jcg, "initialize_grid", init), patch.object(jcg, "_sync_orphan_coins", return_value=False), \
+             patch.object(jcg.gist_writer, "_read_gist_file", lambda f: [dict(j) for j in remote]), \
+             patch.object(jcg.gist_writer, "_write_gist", return_value=False) as write:
+            jcg.main()
+            jcg.main()
+            self.assertEqual(len(placed), 1)
+            self.assertTrue(tmp.exists())
+            write.return_value = True
+            with patch.object(jcg, "process_grid", return_value=False), \
+                 patch.object(jcg, "_check_grid_safety", return_value=False), \
+                 patch.object(jcg.upbit_api, "get_price", return_value={"price": 1}):
+                jcg.main()
+            self.assertFalse(tmp.exists())
+            self.assertEqual(write.call_args[0][0]["coin_grid_jobs.json"][0]["grids"][0]["buy_uuid"], "B1")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -631,6 +631,9 @@ async function handleCoinGrid(req, res, gistId, ghToken) {
       body._reinit_cooldown_until = now + REINIT_COOLDOWN_MS;
     }
 
+    // 사용자가 직접 재초기화하면 잔액부족 매수 중지를 해제
+    if (body.status === 'reinit') Object.assign(body, { buy_paused: false, paused_notified: false, funds_fail_count: 0 });
+
     list[idx] = { ...list[idx], ...body };
     const ok = await writeGistFile(gistId, ghToken, FILENAME, list);
     return res.status(ok ? 200 : 500).json(ok ? list[idx] : { error: '저장 실패' });

@@ -126,7 +126,8 @@ async function atRefreshPrices() {
       const d = await r.json();
       if (!d.price) continue;
       const priceText = `${d.price.toLocaleString()}원 (${d.chgPct >= 0 ? '+' : ''}${d.chgPct}%)`;
-      _ctPriceCache[job.ticker] = { ..._ctPriceCache[job.ticker], priceText, cur: d.price };
+      const day = await _agFetchDayRange(job.ticker);
+      _ctPriceCache[job.ticker] = { ..._ctPriceCache[job.ticker], priceText, cur: d.price, ...(day && { day }) };
       const curEl = document.getElementById(`ag-grid-curprice-${job.ticker}`);
       if (curEl) curEl.textContent = `현재가 ${priceText}`;
       gridPriceUpdated = true;
@@ -134,6 +135,18 @@ async function atRefreshPrices() {
   }
   // 이탈 배지의 경과시간을 갱신하려면 재렌더 필요 — 잡당 한 번이 아니라 한 번만
   if (gridPriceUpdated) agRenderJobs();
+}
+
+// 금일 최고·최저가(KRX 일봉 기준). 오늘 봉이 없으면(휴장·개장 전) null
+async function _agFetchDayRange(ticker) {
+  try {
+    const r = await fetch(`/api/quote?ticker=${ticker}&chart=1&interval=1d`);
+    const last = (await r.json()).candles?.slice(-1)[0];
+    const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(new Date());
+    return last && last.time === today && last.high > 0 ? { high: last.high, low: last.low } : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 async function atLoadAll() {
@@ -1546,6 +1559,7 @@ function agRenderJobs() {
           <span style="font-size:11px;color:var(--muted);margin-left:6px">${job.ticker}</span>
           <span style="font-size:11px;color:${statusColor[job.status]};margin-left:6px;font-weight:600">${statusLabel[job.status]||job.status}${job.buy_paused ? ' · 잔액부족 매수중지' : ''}</span>
           ${job.status !== 'stopped' ? `<span id="ag-grid-curprice-${job.ticker}" style="color:#8b5cf6;font-size:11px;font-weight:700;margin-left:8px">${_ctPriceCache[job.ticker]?.priceText ? `현재가 ${_ctPriceCache[job.ticker].priceText}` : '현재가 조회중...'}</span>` : ''}
+          ${job.status !== 'stopped' && _ctPriceCache[job.ticker]?.day ? `<div style="font-size:11px;margin-top:2px;color:var(--muted)">금일 최고 <b style="color:#ef4444">${_ctPriceCache[job.ticker].day.high.toLocaleString()}원</b> · 최저 <b style="color:#3b82f6">${_ctPriceCache[job.ticker].day.low.toLocaleString()}원</b></div>` : ''}
         </div>
         <div style="display:flex;gap:6px">
           ${canStop ? `<button onclick="agToggleGridEdit('${job.ticker}')" style="padding:3px 10px;border:1px solid var(--border);border-radius:6px;background:none;font-size:11px;color:var(--muted);cursor:pointer">${_agEditingTicker === job.ticker ? '닫기' : '편집'}</button>` : ''}

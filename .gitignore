@@ -18,3 +18,4 @@ __pycache__/
 .env*
 
 trader/stock_grid_unsaved.json
+trader/coin_grid_unsaved.json
