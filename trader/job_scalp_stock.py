@@ -660,17 +660,17 @@ def main():
             qty = int(auto_cfg.get("test_fixed_qty", 1))
             logger.info("%s(%s) 테스트모드 — 고정 %d주 (%s까지)", name, ticker, qty, test_until)
         elif qty <= 0 and amount > 0:
-            # 설정 예산(amount)이 실제 예수금보다 크면 "주문 가능한 금액을
-            # 초과했습니다"로 진입 자체가 계속 실패함 — 예수금 한도 내에서
+            # 설정 예산(amount)이 매수가능금액보다 크면 "주문 가능한 금액을
+            # 초과했습니다"로 진입 자체가 계속 실패함 — 매수가능금액 한도 내에서
             # 살 수 있는 만큼만 수량을 줄여서 시도.
             try:
-                cash = kis_api.get_balance()["cash"]
+                cash = kis_api.get_orderable_cash()
             except Exception as e:
-                logger.warning("%s(%s) 예수금 조회 실패 — 설정 예산 그대로 사용: %s", name, ticker, e)
+                logger.warning("%s(%s) 매수가능금액 조회 실패 — 설정 예산 그대로 사용: %s", name, ticker, e)
                 cash = amount
             qty = int(min(amount, cash) // cur_price)
         if qty < 1:
-            logger.warning("%s(%s) 수량/금액 미설정 또는 예수금 부족 — 건너뜀", name, ticker)
+            logger.warning("%s(%s) 수량/금액 미설정 또는 매수가능금액 부족 — 건너뜀", name, ticker)
             continue
 
         logger.info("★ [진입] %s(%s) @ %d원 — %s", name, ticker, cur_price, reason)

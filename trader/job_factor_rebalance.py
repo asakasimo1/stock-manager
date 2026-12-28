@@ -114,8 +114,7 @@ def main():
     if to_buy:
         # 매도 후 갱신된 잔고 재조회 (bal_pre는 매도 전 스냅샷)
         try:
-            bal  = kis_api.get_balance()
-            cash = bal["cash"]
+            cash = kis_api.get_orderable_cash()
         except Exception as e:
             logger.error("잔고 조회 실패: %s", e)
             notify.send(f"❌ [팩터] 잔고 조회 실패 — {e}")

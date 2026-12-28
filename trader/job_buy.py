@@ -67,8 +67,7 @@ def main():
                 positions[h["ticker"]] = pos
         time.sleep(0.5)
 
-    bal  = kis_api.get_balance()
-    cash = bal["cash"]
+    cash = kis_api.get_orderable_cash()
     time.sleep(0.3)
 
     slots = MAX_POSITIONS - len(positions)

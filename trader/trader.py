@@ -132,7 +132,7 @@ def job_buy():
 
     try:
         bal = kis_api.get_balance()
-        cash = bal["cash"]
+        cash = kis_api.get_orderable_cash()
 
         # 초기 자산 기록 (당일 최초 실행 시)
         if state["initial_cash"] == 0:
