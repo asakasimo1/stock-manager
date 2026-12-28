@@ -14,6 +14,7 @@ import { sellHolding } from './_stock-sell.js';
 let _gistCache   = null;
 let _gistCacheAt = 0;
 const GIST_TTL   = 300_000; // 5분 (프론트 _fetchGistData TTL과 동일)
+const ACCOUNT_TTL = 30_000; // 잔고(mode=account)만 30초 — 5분이면 매매 직후 화면이 옛 값
 
 // ── KIS 토큰 캐시 (warm 인스턴스 간 재사용) ─────────────────
 let _tokenCache = null;
@@ -339,7 +340,7 @@ export default async function handler(req, res) {
     try {
       let gist;
       const now = Date.now();
-      if (_gistCache && now - _gistCacheAt < GIST_TTL) {
+      if (_gistCache && now - _gistCacheAt < ACCOUNT_TTL) {
         gist = _gistCache;
       } else {
         const r = await fetch(`https://api.github.com/gists/${gistId}`, { headers: ghHeaders });

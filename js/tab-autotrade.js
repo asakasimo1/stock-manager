@@ -139,18 +139,21 @@ async function atRefreshPrices() {
 async function atLoadAll() {
   try {
     // /api/data는 전역 캐시 재사용 (dashboard/portfolio 탭이 이미 로드했으면 네트워크 불필요)
-    const [rSell, rBuy, rGrid, rScalp, gistData] = await Promise.all([
+    const [rSell, rBuy, rGrid, rScalp, gistData, rAccount] = await Promise.all([
       fetch('/api/profit-sell'),
       fetch('/api/profit-buy'),
       fetch('/api/stock-grid'),
       fetch('/api/scalp-stock'),
       _fetchGistData(),
+      fetch('/api/data?mode=account').catch(() => null),
     ]);
     if (rSell.ok)  _atJobs    = await rSell.json();
     if (rBuy.ok)   _abJobs    = await rBuy.json();
     if (rGrid.ok)  _agJobs    = await rGrid.json();
     if (rScalp.ok) _asJobs    = await rScalp.json();
-    _atAccount = gistData.account_balance || null;
+    // 잔고는 30초 캐시 경로에서 — 실패하면 전체 데이터(5분 캐시)의 값을 쓴다
+    const fresh = rAccount?.ok ? (await rAccount.json()).account_balance : null;
+    _atAccount = fresh || gistData.account_balance || null;
   } catch (e) {
     console.warn('자동매매 데이터 로드 실패:', e);
   }
@@ -177,7 +180,7 @@ async function atRefreshBalance() {
       if (btn) btn.textContent = `⟳ 조회중... (${--sec}초)`;
       if (sec <= 0) {
         clearInterval(tick);
-        fetch('/api/data').then(res => res.json()).then(d => {
+        fetch('/api/data?mode=account').then(res => res.json()).then(d => {
           _atAccount = d.account_balance || null;
           atRenderAccount();
           if (btn) { btn.disabled = false; btn.textContent = '⟳ 잔고 새로고침'; }
